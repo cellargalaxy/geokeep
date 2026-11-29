@@ -1,8 +1,8 @@
 .git
 log
 resource
-doc
-static_test
+vibe
 *.log
 *.test
-static/wasm
+web/node_modules
+static/dist

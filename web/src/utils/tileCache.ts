@@ -1,0 +1,208 @@
+import type maplibregl from 'maplibre-gl'
+import type { RequestParameters, ResourceType } from 'maplibre-gl'
+
+const PROTOCOL_NAME = 'cached'
+const PROTOCOL_PREFIX = `${PROTOCOL_NAME}://`
+const DB_NAME = 'geokeep_tile_cache_v1'
+const STORE_NAME = 'tiles'
+const DB_VERSION = 1
+const TILE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_CACHED_TILES = 4000
+const PRUNE_BATCH_SIZE = 500
+const PRUNE_CHECK_INTERVAL = 200
+
+interface CachedTileRecord {
+  key: string
+  data: ArrayBuffer
+  savedAt: number
+  touchedAt: number
+}
+
+let registered = false
+let dbPromise: Promise<IDBDatabase | null> | null = null
+let writeCounter = 0
+const inFlight = new Map<string, Promise<ArrayBuffer>>()
+
+function openCacheDb(): Promise<IDBDatabase | null> {
+  if (dbPromise) return dbPromise
+  if (typeof indexedDB === 'undefined') {
+    dbPromise = Promise.resolve(null)
+    return dbPromise
+  }
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' })
+          store.createIndex('touchedAt', 'touchedAt', { unique: false })
+        }
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+  return dbPromise
+}
+
+// 统一分域名镜像（如 a/b/c.tile.opentopomap.org），避免同一张瓦片命中不同子域重复下载
+function normalizeCacheKey(url: string): string {
+  return url.replace(/^https:\/\/[a-c]\.tile\.opentopomap\.org\//, 'https://tile.opentopomap.org/')
+}
+
+async function readCachedBuffer(key: string): Promise<ArrayBuffer | null> {
+  const db = await openCacheDb()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly')
+      const req = tx.objectStore(STORE_NAME).get(key)
+      req.onsuccess = () => {
+        const rec = req.result as CachedTileRecord | undefined
+        if (!rec || !rec.data) {
+          resolve(null)
+          return
+        }
+        if (Date.now() - rec.savedAt > TILE_TTL_MS) {
+          resolve(null)
+          return
+        }
+        resolve(rec.data)
+      }
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function writeCachedBuffer(key: string, data: ArrayBuffer): Promise<void> {
+  const db = await openCacheDb()
+  if (!db) return
+  const now = Date.now()
+  const record: CachedTileRecord = {
+    key,
+    data: data.slice(0),
+    savedAt: now,
+    touchedAt: now,
+  }
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      tx.objectStore(STORE_NAME).put(record)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+  writeCounter++
+  if (writeCounter % PRUNE_CHECK_INTERVAL === 0) {
+    void pruneOldTiles(db)
+  }
+}
+
+async function pruneOldTiles(db: IDBDatabase): Promise<void> {
+  try {
+    const count = await new Promise<number>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly')
+      const req = tx.objectStore(STORE_NAME).count()
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(0)
+    })
+    if (count <= MAX_CACHED_TILES) return
+
+    const toDelete = Math.max(PRUNE_BATCH_SIZE, count - MAX_CACHED_TILES)
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      const index = tx.objectStore(STORE_NAME).index('touchedAt')
+      let deleted = 0
+      const cursorReq = index.openCursor()
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor || deleted >= toDelete) return
+        cursor.delete()
+        deleted++
+        cursor.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    })
+  } catch {
+    // 清理异常不影响主流程
+  }
+}
+
+async function fetchAndCache(realUrl: string, cacheKey: string): Promise<ArrayBuffer> {
+  const existing = inFlight.get(cacheKey)
+  if (existing) {
+    return existing
+  }
+
+  // 共享下载不绑定单个请求的中止信号，避免地形源与阴影源或微调视野互相打断，同时让慢源瓦片完成落库复用
+  const task = (async () => {
+    const resp = await fetch(realUrl)
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} ${resp.statusText}`)
+    }
+    const buf = await resp.arrayBuffer()
+    if (buf.byteLength > 0) {
+      void writeCachedBuffer(cacheKey, buf)
+    }
+    return buf
+  })()
+
+  inFlight.set(cacheKey, task)
+  try {
+    return await task
+  } finally {
+    if (inFlight.get(cacheKey) === task) {
+      inFlight.delete(cacheKey)
+    }
+  }
+}
+
+function decodeForRequestType(buf: ArrayBuffer, type: RequestParameters['type']): unknown {
+  if (type === 'json') {
+    return JSON.parse(new TextDecoder().decode(buf))
+  }
+  if (type === 'string') {
+    return new TextDecoder().decode(buf)
+  }
+  // 复制一份独立 ArrayBuffer，避免跨 Worker 传输后原缓冲区被 detach
+  return buf.slice(0)
+}
+
+export function registerTileCacheProtocol(maplibre: typeof maplibregl): void {
+  if (registered) return
+  registered = true
+
+  maplibre.addProtocol(PROTOCOL_NAME, async (params) => {
+    const realUrl = params.url.slice(PROTOCOL_PREFIX.length)
+    const cacheKey = normalizeCacheKey(realUrl)
+
+    const cached = await readCachedBuffer(cacheKey)
+    if (cached) {
+      return { data: decodeForRequestType(cached, params.type) }
+    }
+
+    const buf = await fetchAndCache(realUrl, cacheKey)
+    return { data: decodeForRequestType(buf, params.type) }
+  })
+}
+
+export function transformTileRequest(url: string, resourceType?: ResourceType): RequestParameters {
+  if (
+    url.startsWith('https://') &&
+    (resourceType === 'Tile' ||
+      resourceType === 'Glyphs' ||
+      resourceType === 'SpriteImage' ||
+      resourceType === 'SpriteJSON')
+  ) {
+    return { url: `${PROTOCOL_PREFIX}${url}` }
+  }
+  return { url }
+}

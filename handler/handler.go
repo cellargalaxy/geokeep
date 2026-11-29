@@ -1,0 +1,97 @@
+package handler
+
+import (
+	"context"
+	"io/fs"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+
+	"github.com/cellargalaxy/geokeep/config"
+	"github.com/cellargalaxy/geokeep/service"
+	"github.com/cellargalaxy/geokeep/static"
+	"github.com/cellargalaxy/go_common/util"
+	"github.com/gin-gonic/gin"
+	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
+)
+
+func Init(ctx context.Context) error {
+	engine := NewEngine(ctx)
+	addr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
+	if addr == "" {
+		addr = config.ListenAddress
+	}
+	err := engine.Run(addr)
+	if err != nil {
+		logrus.WithContext(ctx).WithFields(logrus.Fields{"addr": addr, "err": err}).Error("服务启动，异常")
+		return errors.Errorf("服务启动，异常: %+v", err)
+	}
+	return nil
+}
+
+func NewEngine(ctx context.Context) *gin.Engine {
+	engine := gin.Default()
+	engine.Use(util.GinLog)
+
+	// 纯内存探活，不查数据库
+	engine.GET(util.PathPing, util.GinPing)
+
+	// 认证接口
+	engine.POST(config.PathAuthLogin, Login)
+	engine.POST(config.PathAuthLogout, Logout)
+	engine.GET(config.PathAuthMe, requireAuth, Me)
+
+	// 数据查询、导出与写入接口
+	engine.POST(config.PathPointSelect, requireAuth, util.NewGinPost("位置点查询", service.SelectPoints))
+	engine.POST(config.PathPointMap, requireAuth, util.NewGinPost("地图轨迹查询", service.QueryMap))
+	engine.POST(config.PathPointCalendar, requireAuth, util.NewGinPost("日历高亮查询", service.QueryCalendar))
+	engine.GET(config.PathPointExport, requireAuth, ExportPoints)
+	engine.POST(config.PathPointBatch, requireAuth, requireWrite, BatchInsertPoints)
+	engine.POST(config.PathPointDelete, requireAuth, requireWrite, util.NewGinPost("位置点批量删除", service.DeletePoints))
+
+	// 第三方定位应用上报接口（独立限流与协议返回）
+	engine.POST(config.PathReportOwntracks, requireApiKey, ReportOwntracks)
+	engine.POST(config.PathReportOverland, requireApiKey, ReportOverland)
+	engine.POST(config.PathReportTraccar, requireApiKey, ReportTraccar)
+	engine.GET(config.PathReportTraccar, requireApiKey, ReportTraccar)
+
+	// 内嵌前端静态资源与单页回退
+	distFS, err := static.DistFS()
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(distFS))
+	engine.NoRoute(func(c *gin.Context) {
+		reqPath := c.Request.URL.Path
+		if strings.HasPrefix(reqPath, "/api/") {
+			c.JSON(http.StatusNotFound, util.NewHttpResp(http.StatusNotFound, "接口不存在", nil))
+			return
+		}
+		cleanPath := strings.TrimPrefix(path.Clean("/"+reqPath), "/")
+		if cleanPath != "" && fileExists(distFS, cleanPath) {
+			if strings.HasPrefix(cleanPath, "assets/") {
+				c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				c.Header("Cache-Control", "max-age=600")
+			}
+			fileServer.ServeHTTP(c.Writer, c.Request)
+			return
+		}
+		indexBytes, readErr := fs.ReadFile(distFS, "index.html")
+		if readErr != nil {
+			c.String(http.StatusNotFound, "frontend not built")
+			return
+		}
+		c.Header("Cache-Control", "no-cache")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+	})
+
+	return engine
+}
+
+func fileExists(fsys fs.FS, name string) bool {
+	info, err := fs.Stat(fsys, name)
+	return err == nil && !info.IsDir()
+}
