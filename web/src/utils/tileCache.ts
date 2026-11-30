@@ -31,7 +31,26 @@ function openCacheDb(): Promise<IDBDatabase | null> {
     dbPromise = Promise.resolve(null)
     return dbPromise
   }
-  dbPromise = new Promise((resolve) => {
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return
+      settled = true
+      resolve(db)
+    }
+    const attachLifecycle = (db: IDBDatabase, owner: Promise<IDBDatabase | null>) => {
+      db.onversionchange = () => {
+        db.close()
+        if (dbPromise === owner) {
+          dbPromise = null
+        }
+      }
+      db.onclose = () => {
+        if (dbPromise === owner) {
+          dbPromise = null
+        }
+      }
+    }
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION)
       req.onupgradeneeded = () => {
@@ -46,13 +65,39 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           store.createIndex('savedAt', 'savedAt', { unique: false })
         }
       }
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => resolve(null)
+      req.onsuccess = () => {
+        const db = req.result
+        if (settled) {
+          // 此前因旧标签页占用触发过 onblocked 降级，升级解阻后平滑接回缓存连接
+          if (dbPromise === opening || dbPromise === null) {
+            const recovered = Promise.resolve(db)
+            attachLifecycle(db, recovered)
+            dbPromise = recovered
+          } else {
+            db.close()
+          }
+          return
+        }
+        attachLifecycle(db, opening)
+        finish(db)
+      }
+      // 旧标签页未释放旧版连接导致升级阻塞时立即降级走网络，避免所有瓦片永久挂起
+      req.onblocked = () => finish(null)
+      req.onerror = () => finish(null)
     } catch {
-      resolve(null)
+      finish(null)
     }
   })
-  return dbPromise
+  dbPromise = opening
+  return opening
+}
+
+export function resetTileCacheForTest(): void {
+  registered = false
+  dbPromise = null
+  writeCounter = 0
+  pruning = false
+  inFlight.clear()
 }
 
 // 统一分域名镜像（如 a/b/c.tile.opentopomap.org），避免同一张瓦片命中不同子域重复下载

@@ -54,7 +54,8 @@ func DetectWindowAnomalies(stream []*model.Point) []int64 {
 	var flagged []int64
 	active := stream
 
-	// 先检短窗口再检长窗口：每轮剔除已标记漂移点，既防止被更长窗口裹挟误伤正常点，也避免残留漂移点挡住相邻异常段
+	// 先检短窗口再检长窗口：每轮剔除已标记漂移点后重置回单点窗口重扫，
+	// 既防止残留漂移点漏判，也防止残留漂移点被更长窗口裹挟误伤相邻正常点
 	for runLen := 1; runLen <= anomalyMaxRunPoints; runLen++ {
 		windowSize := runLen + 2
 		if len(active) < windowSize {
@@ -97,6 +98,7 @@ func DetectWindowAnomalies(stream []*model.Point) []int64 {
 				}
 			}
 			active = filtered
+			runLen = 0
 		}
 	}
 	return flagged

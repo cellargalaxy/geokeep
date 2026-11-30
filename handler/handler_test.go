@@ -103,8 +103,29 @@ func TestPingAndAuthPermissionsAndStreamingExport(t *testing.T) {
 		t.Fatalf("ping failed: code=%d", pingRec.Code)
 	}
 
-	// 2. 读写用户登录并批量导入（含正常点与漂移噪点）
+	// 2. 读写用户登录，校验 /api/auth/me 正常返回读写身份并批量导入（含正常点与漂移噪点）
 	writeCookie := loginAndGetCookie(t, engine, "admin", writePass)
+	writeMeReq := httptest.NewRequest(http.MethodGet, config.PathAuthMe, nil)
+	writeMeReq.AddCookie(writeCookie)
+	writeMeRec := httptest.NewRecorder()
+	engine.ServeHTTP(writeMeRec, writeMeReq)
+	var writeMeEnv struct {
+		Code int            `json:"code"`
+		Data model.UserInfo `json:"data"`
+	}
+	if err := json.Unmarshal(writeMeRec.Body.Bytes(), &writeMeEnv); err != nil || writeMeEnv.Code != 200 ||
+		writeMeEnv.Data.Username != "admin" || writeMeEnv.Data.Role != model.RoleWrite || !writeMeEnv.Data.CanWrite {
+		t.Fatalf("unexpected write user /api/auth/me response: %s", writeMeRec.Body.String())
+	}
+
+	// 同步校验 Authorization Bearer 令牌方式可正常通过 /api/auth/me
+	bearerMeReq := httptest.NewRequest(http.MethodGet, config.PathAuthMe, nil)
+	bearerMeReq.Header.Set("Authorization", "Bearer "+writeCookie.Value)
+	bearerMeRec := httptest.NewRecorder()
+	engine.ServeHTTP(bearerMeRec, bearerMeReq)
+	if !strings.Contains(bearerMeRec.Body.String(), `"code":200`) || !strings.Contains(bearerMeRec.Body.String(), `"username":"admin"`) {
+		t.Fatalf("unexpected bearer /api/auth/me response: %s", bearerMeRec.Body.String())
+	}
 	baseTs := int64(1700000000)
 	batchReq := model.PointBatchInsertReq{
 		Points: []model.PointInput{
@@ -125,8 +146,20 @@ func TestPingAndAuthPermissionsAndStreamingExport(t *testing.T) {
 		t.Fatalf("unexpected batch insert response: %s", rec.Body.String())
 	}
 
-	// 3. 只读用户可查询地图、可流式导出，但禁止批量写入与删除
+	// 3. 只读用户可查询当前身份与地图、可流式导出，但禁止批量写入与删除
 	readCookie := loginAndGetCookie(t, engine, "guest", readPass)
+	readMeReq := httptest.NewRequest(http.MethodGet, config.PathAuthMe, nil)
+	readMeReq.AddCookie(readCookie)
+	readMeRec := httptest.NewRecorder()
+	engine.ServeHTTP(readMeRec, readMeReq)
+	var readMeEnv struct {
+		Code int            `json:"code"`
+		Data model.UserInfo `json:"data"`
+	}
+	if err := json.Unmarshal(readMeRec.Body.Bytes(), &readMeEnv); err != nil || readMeEnv.Code != 200 ||
+		readMeEnv.Data.Username != "guest" || readMeEnv.Data.Role != model.RoleRead || readMeEnv.Data.CanWrite {
+		t.Fatalf("unexpected read-only user /api/auth/me response: %s", readMeRec.Body.String())
+	}
 	for _, path := range []string{config.PathPointBatch, config.PathPointDelete} {
 		forbidReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		forbidReq.Header.Set("Content-Type", "application/json")

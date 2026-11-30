@@ -22,8 +22,8 @@ func TestQueryMapLargeStreamSimplificationAndExactStats(t *testing.T) {
 	})
 
 	const (
-		seg1Count    = 13000
-		seg2Count    = 13000
+		seg1Count    = 16000
+		seg2Count    = 16000
 		anomalyCount = 20
 		baseTs       = int64(1700000000)
 	)
@@ -136,5 +136,32 @@ func TestQueryMapLargeStreamSimplificationAndExactStats(t *testing.T) {
 	}
 	if keptAnomalies != anomalyCount {
 		t.Fatalf("expected all %d sparse anomalies preserved, got=%d", anomalyCount, keptAnomalies)
+	}
+}
+
+func TestStreamingPointSamplerCompactionAndTailPreservation(t *testing.T) {
+	sampler := newStreamingPointSampler(4)
+	for i := 1; i <= 35; i++ {
+		sampler.add(&model.Point{
+			Id:        int64(i),
+			Timestamp: 1700000000 + int64(i*10),
+			Latitude:  31.2 + float64(i)*0.0001,
+			Longitude: 121.4,
+		})
+	}
+	items, simplified := sampler.finish()
+	if !simplified {
+		t.Fatalf("expected streamingPointSampler simplified=true")
+	}
+	if sampler.stride <= 1 {
+		t.Fatalf("expected stride > 1 after compaction, got=%d", sampler.stride)
+	}
+	if len(items) == 0 || items[0].Id != 1 || items[len(items)-1].Id != 35 {
+		t.Fatalf("expected first id 1 and tail id 35 preserved, got len=%d", len(items))
+	}
+	for i := 1; i < len(items); i++ {
+		if items[i].Id <= items[i-1].Id {
+			t.Fatalf("sampled ids not strictly increasing at %d: %d <= %d", i, items[i].Id, items[i-1].Id)
+		}
 	}
 }

@@ -231,6 +231,42 @@ func TestAnomalyDetectionRules(t *testing.T) {
 	if len(stayFlagged) != 1 || stayFlagged[0] != 51 {
 		t.Fatalf("expected stay contradiction id 51 flagged, got=%v", stayFlagged)
 	}
+
+	// 相邻异位双漂移点（附带两个正常尾点）：两个漂移点均须检出，且严禁把后续正常点 63 裹进双点窗口误杀
+	twoOppositeSpikesWithTwoNormals := []*model.Point{
+		{Id: 60, Timestamp: baseTs, Latitude: 31.2300, Longitude: 121.4700},
+		{Id: 61, Timestamp: baseTs + 30, Latitude: 31.8000, Longitude: 121.4700},  // ~63km north spike
+		{Id: 62, Timestamp: baseTs + 60, Latitude: 30.6000, Longitude: 121.4700},  // ~70km south spike
+		{Id: 63, Timestamp: baseTs + 90, Latitude: 31.2300, Longitude: 121.4700},  // normal
+		{Id: 64, Timestamp: baseTs + 120, Latitude: 31.2300, Longitude: 121.4700}, // normal
+	}
+	oppTwoFlagged := DetectWindowAnomalies(twoOppositeSpikesWithTwoNormals)
+	if len(oppTwoFlagged) != 2 || oppTwoFlagged[0] != 61 || oppTwoFlagged[1] != 62 {
+		t.Fatalf("expected only opposite spikes [61 62] flagged (not normal 63), got=%v", oppTwoFlagged)
+	}
+
+	// 相邻异位双漂移点（仅带单个正常尾点）：压缩后必须重扫单点窗口，不得漏判第二个漂移点 72
+	twoOppositeSpikesWithOneNormal := []*model.Point{
+		{Id: 70, Timestamp: baseTs, Latitude: 31.2300, Longitude: 121.4700},
+		{Id: 71, Timestamp: baseTs + 30, Latitude: 31.8000, Longitude: 121.4700}, // spike 1
+		{Id: 72, Timestamp: baseTs + 60, Latitude: 30.6000, Longitude: 121.4700}, // spike 2
+		{Id: 73, Timestamp: baseTs + 90, Latitude: 31.2300, Longitude: 121.4700}, // normal
+	}
+	oppOneFlagged := DetectWindowAnomalies(twoOppositeSpikesWithOneNormal)
+	if len(oppOneFlagged) != 2 || oppOneFlagged[0] != 71 || oppOneFlagged[1] != 72 {
+		t.Fatalf("expected both opposite spikes [71 72] flagged, got=%v", oppOneFlagged)
+	}
+
+	// 纯直线双边不可能超速（绕路距离为 0，单靠双边速度 > 2500 km/h 拦截）
+	straightHypersonic := []*model.Point{
+		{Id: 80, Timestamp: baseTs, Latitude: 30.0, Longitude: 110.0},
+		{Id: 81, Timestamp: baseTs + 10, Latitude: 30.0, Longitude: 111.0}, // ~96km in 10s ~= 34600 km/h
+		{Id: 82, Timestamp: baseTs + 20, Latitude: 30.0, Longitude: 112.0}, // ~96km in 10s ~= 34600 km/h
+	}
+	hypersonicFlagged := DetectWindowAnomalies(straightHypersonic)
+	if len(hypersonicFlagged) != 1 || hypersonicFlagged[0] != 81 {
+		t.Fatalf("expected straight bilateral hypersonic id 81 flagged, got=%v", hypersonicFlagged)
+	}
 }
 
 func TestDownsampleMapPointsPreservesAnomalies(t *testing.T) {

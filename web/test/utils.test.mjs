@@ -3,7 +3,12 @@ import crypto from 'node:crypto'
 import test from 'node:test'
 import { parseTrackText } from '../src/utils/parsers.ts'
 import { hashPasswordOffline, pbkdf2Sha256Fallback } from '../src/utils/password.ts'
-import { normalizeCacheKey, transformTileRequest } from '../src/utils/tileCache.ts'
+import {
+  normalizeCacheKey,
+  registerTileCacheProtocol,
+  resetTileCacheForTest,
+  transformTileRequest,
+} from '../src/utils/tileCache.ts'
 
 // 为 Node 环境提供最小 GPX DOMParser 适配器，验证浏览器解析核心逻辑与缺失属性边界
 class MiniXmlElement {
@@ -211,4 +216,135 @@ test('tileCache normalizes OpenTopoMap mirrors and intercepts only cacheable HTT
     transformTileRequest('http://127.0.0.1:7678/api/points/map', 'Tile'),
     { url: 'http://127.0.0.1:7678/api/points/map' },
   )
+})
+
+function createMockIndexedDb(records) {
+  let closed = false
+  const mockDb = {
+    objectStoreNames: { contains: () => true },
+    onversionchange: null,
+    onclose: null,
+    get closed() {
+      return closed
+    },
+    close() {
+      closed = true
+      if (this.onclose) this.onclose()
+    },
+    transaction(_storeName, _mode) {
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore() {
+          return {
+            get(key) {
+              const req = { result: records.get(key), onsuccess: null, onerror: null }
+              queueMicrotask(() => req.onsuccess && req.onsuccess())
+              return req
+            },
+            put(rec) {
+              records.set(rec.key, rec)
+              queueMicrotask(() => tx.oncomplete && tx.oncomplete())
+            },
+          }
+        },
+      }
+      return tx
+    },
+  }
+  return mockDb
+}
+
+test('tileCache falls back on IndexedDB onblocked, recovers on unblock, and handles TTL/versionchange', async () => {
+  const prevIndexedDb = globalThis.indexedDB
+  const prevFetch = globalThis.fetch
+  try {
+    resetTileCacheForTest()
+    const records = new Map()
+    const mockDb = createMockIndexedDb(records)
+    let pendingOpenReq = null
+    let fetchCount = 0
+
+    globalThis.indexedDB = {
+      open() {
+        const req = {
+          result: mockDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onblocked: null,
+          onerror: null,
+        }
+        pendingOpenReq = req
+        // 模拟旧标签页占用连接触发 onblocked
+        queueMicrotask(() => req.onblocked && req.onblocked())
+        return req
+      },
+    }
+    globalThis.fetch = async () => {
+      fetchCount++
+      const payload = new Uint8Array([fetchCount, 2, 3, 4])
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        arrayBuffer: async () => payload.buffer,
+      }
+    }
+
+    let protocolHandler = null
+    registerTileCacheProtocol({
+      addProtocol(_name, handler) {
+        protocolHandler = handler
+      },
+    })
+    assert.ok(protocolHandler)
+
+    // 1. 升级阻塞期间必须立刻降级走网络，不能挂死
+    const res1 = await protocolHandler({
+      url: 'cached://https://a.tile.opentopomap.org/10/1/1.png',
+      type: 'arrayBuffer',
+    })
+    assert.equal(fetchCount, 1)
+    assert.deepEqual(Array.from(new Uint8Array(res1.data)), [1, 2, 3, 4])
+
+    // 2. 模拟旧标签页关闭后升级解阻，自动接回缓存连接并命中镜像归一缓存
+    pendingOpenReq.onsuccess()
+    const res2 = await protocolHandler({
+      url: 'cached://https://a.tile.opentopomap.org/10/1/1.png',
+      type: 'arrayBuffer',
+    })
+    assert.equal(fetchCount, 2)
+    assert.deepEqual(Array.from(new Uint8Array(res2.data)), [2, 2, 3, 4])
+    // 等待异步写入微任务落库
+    await new Promise((r) => setTimeout(r, 10))
+
+    // 同一瓦片经由 b 分域名访问必须直接命中缓存，不再触发网络 fetch
+    const res3 = await protocolHandler({
+      url: 'cached://https://b.tile.opentopomap.org/10/1/1.png',
+      type: 'arrayBuffer',
+    })
+    assert.equal(fetchCount, 2)
+    assert.deepEqual(Array.from(new Uint8Array(res3.data)), [2, 2, 3, 4])
+
+    // 3. 超过 30 天有效期记录必须视为失效并重新拉取
+    const key = normalizeCacheKey('https://a.tile.opentopomap.org/10/1/1.png')
+    const expiredRec = records.get(key)
+    expiredRec.savedAt = Date.now() - 31 * 24 * 60 * 60 * 1000
+    const res4 = await protocolHandler({
+      url: 'cached://https://c.tile.opentopomap.org/10/1/1.png',
+      type: 'arrayBuffer',
+    })
+    assert.equal(fetchCount, 3)
+    assert.deepEqual(Array.from(new Uint8Array(res4.data)), [3, 2, 3, 4])
+
+    // 4. 收到新版升级通知时必须主动关闭旧连接，避免阻塞其他标签页
+    assert.equal(mockDb.closed, false)
+    mockDb.onversionchange()
+    assert.equal(mockDb.closed, true)
+  } finally {
+    resetTileCacheForTest()
+    globalThis.indexedDB = prevIndexedDb
+    globalThis.fetch = prevFetch
+  }
 })
