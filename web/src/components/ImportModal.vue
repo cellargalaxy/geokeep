@@ -48,6 +48,13 @@ async function startImport() {
   running.value = true
   totals.value = { inserted: 0, skipped: 0, anomalies: 0 }
   progressPct.value = 0
+  for (const report of reports.value) {
+    report.status = 'pending'
+    report.inserted = 0
+    report.skipped = 0
+    report.anomalies = 0
+    report.error = undefined
+  }
 
   try {
     for (let i = 0; i < selectedFiles.value.length; i++) {

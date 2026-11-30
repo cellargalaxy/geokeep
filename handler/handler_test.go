@@ -103,6 +103,16 @@ func TestPingAndAuthPermissionsAndStreamingExport(t *testing.T) {
 		t.Fatalf("ping failed: code=%d", pingRec.Code)
 	}
 
+	// 1.5 超大登录请求体必须被请求体上限拦截
+	oversizedBody := fmt.Sprintf(`{"username":"admin","password":"%s"}`, strings.Repeat("a", maxLoginBodyBytes+1024))
+	oversizedReq := httptest.NewRequest(http.MethodPost, config.PathAuthLogin, strings.NewReader(oversizedBody))
+	oversizedReq.Header.Set("Content-Type", "application/json")
+	oversizedRec := httptest.NewRecorder()
+	engine.ServeHTTP(oversizedRec, oversizedReq)
+	if !strings.Contains(oversizedRec.Body.String(), `"code":400`) {
+		t.Fatalf("expected 400 for oversized login body, got=%s", oversizedRec.Body.String())
+	}
+
 	// 2. 读写用户登录，校验 /api/auth/me 正常返回读写身份并批量导入（含正常点与漂移噪点）
 	writeCookie := loginAndGetCookie(t, engine, "admin", writePass)
 	writeMeReq := httptest.NewRequest(http.MethodGet, config.PathAuthMe, nil)

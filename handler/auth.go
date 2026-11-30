@@ -14,6 +14,8 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const maxLoginBodyBytes = 64 * 1024
+
 func Login(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg := config.GetConfig(ctx)
@@ -23,6 +25,7 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxLoginBodyBytes)
 	var req model.LoginReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, util.NewHttpResp(http.StatusBadRequest, "请求参数解析失败", nil))
