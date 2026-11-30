@@ -91,7 +91,7 @@ func openDb(ctx context.Context, dbPath string) (*gorm.DB, error) {
 
 	dsn := fmt.Sprintf("file:%s?_txlock=immediate", dbPath)
 	sqlDb, err := driver.Open(dsn, func(conn *sqlite3.Conn) error {
-		return conn.Exec("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA busy_timeout=10000;PRAGMA temp_store=MEMORY;")
+		return conn.Exec("PRAGMA busy_timeout=10000;PRAGMA synchronous=NORMAL;PRAGMA temp_store=MEMORY;")
 	})
 	if err != nil {
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath, "err": err}).Error("打开数据库，异常")
@@ -108,6 +108,12 @@ func openDb(ctx context.Context, dbPath string) (*gorm.DB, error) {
 		util.CloseIo(ctx, sqlDb)
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath, "err": err}).Error("打开数据库，初始化 ORM 异常")
 		return nil, errors.Errorf("打开数据库，初始化 ORM 异常: %+v", err)
+	}
+
+	if err := gormDb.WithContext(ctx).Exec("PRAGMA journal_mode=WAL;").Error; err != nil {
+		_ = util.CloseDb(ctx, gormDb)
+		logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath, "err": err}).Error("打开数据库，开启预写日志模式异常")
+		return nil, errors.Errorf("打开数据库，开启预写日志模式异常: %+v", err)
 	}
 
 	if err := gormDb.WithContext(ctx).AutoMigrate(&model.Point{}); err != nil {

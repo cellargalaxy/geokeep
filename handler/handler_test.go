@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cellargalaxy/geokeep/config"
 	"github.com/cellargalaxy/geokeep/model"
@@ -218,6 +221,109 @@ func TestThirdPartyReportsAndBanIsolation(t *testing.T) {
 	engine.ServeHTTP(trRec, trReq)
 	if trRec.Code != http.StatusOK || strings.TrimSpace(trRec.Body.String()) != "[]" {
 		t.Fatalf("unexpected traccar point resp: code=%d body=%s", trRec.Code, trRec.Body.String())
+	}
+
+	// Traccar JSON 上报（coords.speed 单位 m/s -> km/h）与负值速度转空值校验
+	trJsonReq := httptest.NewRequest(http.MethodPost, config.PathReportTraccar,
+		strings.NewReader(`{"location":{"timestamp":1700002100,"coords":{"latitude":31.26,"longitude":121.50,"speed":10}}}`))
+	trJsonReq.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	trJsonReq.Header.Set("Content-Type", "application/json")
+	trJsonRec := httptest.NewRecorder()
+	engine.ServeHTTP(trJsonRec, trJsonReq)
+	if trJsonRec.Code != http.StatusOK {
+		t.Fatalf("unexpected traccar json resp: code=%d body=%s", trJsonRec.Code, trJsonRec.Body.String())
+	}
+
+	negSpeedReq := httptest.NewRequest(http.MethodPost, config.PathReportOwntracks,
+		strings.NewReader(`{"_type":"location","lat":31.27,"lon":121.51,"tst":1700002200,"vel":-1}`))
+	negSpeedReq.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	negSpeedRec := httptest.NewRecorder()
+	engine.ServeHTTP(negSpeedRec, negSpeedReq)
+	if negSpeedRec.Code != http.StatusOK {
+		t.Fatalf("unexpected owntracks negative speed resp: code=%d body=%s", negSpeedRec.Code, negSpeedRec.Body.String())
+	}
+
+	// 查库断言三类协议的速度单位换算结果（OwnTracks km/h、Overland m/s->km/h、Traccar 表单 knots->km/h、Traccar JSON m/s->km/h、负值转 nil）
+	stored, total, err := rdb.SelectPoints(context.Background(), model.PointInquiry{
+		IncludeAnomaly: true,
+		Sort:           model.SortTimestampAsc,
+		Page:           1,
+		PageSize:       20,
+	})
+	if err != nil || total != 5 {
+		t.Fatalf("select reported points failed: total=%d err=%+v", total, err)
+	}
+	type ptKey struct {
+		ts  int64
+		lat float64
+	}
+	byKey := make(map[ptKey]*model.Point, len(stored))
+	for _, pt := range stored {
+		byKey[ptKey{ts: pt.Timestamp, lat: pt.Latitude}] = pt
+	}
+	assertSpeed := func(ts int64, lat, want float64, label string) {
+		pt := byKey[ptKey{ts: ts, lat: lat}]
+		if pt == nil || pt.Speed == nil || math.Abs(*pt.Speed-want) > 1e-6 {
+			t.Fatalf("%s speed mismatch at ts=%d lat=%.2f: got=%v want=%.2f", label, ts, lat, pt, want)
+		}
+	}
+	assertSpeed(1700001000, 31.23, 36.0, "OwnTracks km/h")
+	assertSpeed(1700001000, 31.24, 36.0, "Overland m/s->km/h")
+	assertSpeed(1700002000, 31.25, 18.52, "Traccar OsmAnd knots->km/h")
+	assertSpeed(1700002100, 31.26, 36.0, "Traccar JSON m/s->km/h")
+	if pt := byKey[ptKey{ts: 1700002200, lat: 31.27}]; pt == nil || pt.Speed != nil {
+		t.Fatalf("negative speed must be stored as nil, got=%+v", pt)
+	}
+}
+
+func TestRateBanExpiryResetAndConcurrency(t *testing.T) {
+	const (
+		limit    = 3
+		duration = 5 * time.Minute
+	)
+	ban := new(rateBan)
+	now := time.Now()
+
+	for i := 1; i < limit; i++ {
+		if got := ban.fail(now, duration); got != i {
+			t.Fatalf("fail count mismatch: got=%d want=%d", got, i)
+		}
+		if ban.check(now, limit) {
+			t.Fatalf("should not ban before reaching limit at count=%d", i)
+		}
+	}
+	if got := ban.fail(now, duration); got != limit {
+		t.Fatalf("fail count mismatch at limit: got=%d want=%d", got, limit)
+	}
+	if !ban.check(now.Add(duration-time.Second), limit) {
+		t.Fatalf("should remain banned before expiry")
+	}
+
+	// 到期自动解封，且解封后的首次失败重新从 1 计数，不应立刻再触发封禁
+	afterExpiry := now.Add(duration)
+	if ban.check(afterExpiry, limit) {
+		t.Fatalf("should unban after expiry")
+	}
+	if got := ban.fail(afterExpiry, duration); got != 1 {
+		t.Fatalf("expected count reset to 1 after expiry, got=%d", got)
+	}
+	if ban.check(afterExpiry, limit) {
+		t.Fatalf("first failure after expiry must not immediately re-ban")
+	}
+
+	// 并发失败累加不丢计数
+	concurrentBan := new(rateBan)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			concurrentBan.fail(now, duration)
+		}()
+	}
+	wg.Wait()
+	if concurrentBan.count != 20 {
+		t.Fatalf("concurrent fail count mismatch: got=%d want=20", concurrentBan.count)
 	}
 }
 

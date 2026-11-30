@@ -64,6 +64,7 @@ const mapStats = ref<PointStats>({
   simplified: false,
 })
 const fitTrigger = ref(0)
+let needFitNextMapLoad = false
 let mapReqSeq = 0
 let tableReqSeq = 0
 
@@ -95,7 +96,10 @@ const timeRange = computed<{ start: number; end: number }>(() => {
     }
   }
   if (filterMode.value === 'month') {
-    const [y, m] = selectedMonth.value.split('-').map(Number)
+    const validMonth = /^\d{4}-\d{2}$/.test(selectedMonth.value)
+      ? selectedMonth.value
+      : formatDateLocal(new Date()).slice(0, 7)
+    const [y, m] = validMonth.split('-').map(Number)
     const start = new Date(y, m - 1, 1, 0, 0, 0)
     const end = new Date(y, m, 0, 23, 59, 59)
     return {
@@ -176,6 +180,12 @@ async function loadMapData() {
     mapPoints.value = res.points ?? []
     mapSegments.value = res.segments ?? []
     mapStats.value = res.stats
+    if (needFitNextMapLoad) {
+      needFitNextMapLoad = false
+      if (mapPoints.value.length > 0) {
+        fitTrigger.value++
+      }
+    }
   } catch (err) {
     if (seq !== mapReqSeq) return
     handleApiError(err)
@@ -254,7 +264,11 @@ function triggerExport(format: ExportFormat) {
 
 function applyCustomRange() {
   tablePage.value = 1
-  fitTrigger.value++
+  needFitNextMapLoad = true
+  if (viewMode.value !== 'map') {
+    mapPoints.value = []
+    mapSegments.value = []
+  }
   void refreshCurrentView()
 }
 
@@ -292,8 +306,16 @@ watch(
 )
 
 watch([filterMode, selectedDate, selectedMonth], () => {
+  if (filterMode.value === 'month' && !/^\d{4}-\d{2}$/.test(selectedMonth.value)) {
+    selectedMonth.value = formatDateLocal(new Date()).slice(0, 7)
+    return
+  }
   tablePage.value = 1
-  fitTrigger.value++
+  needFitNextMapLoad = true
+  if (viewMode.value !== 'map') {
+    mapPoints.value = []
+    mapSegments.value = []
+  }
   void refreshCurrentView()
 })
 

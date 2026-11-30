@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cellargalaxy/geokeep/model"
+	"github.com/golang-jwt/jwt"
 )
 
 func TestPasswordHashRoundTrip(t *testing.T) {
@@ -59,6 +60,72 @@ func TestJwtSignParseRoundTrip(t *testing.T) {
 	}
 	if _, err := ParseJwt(ctx, "wrong-secret", tokenStr); err == nil {
 		t.Fatalf("ParseJwt should reject wrong secret")
+	}
+
+	// 过期令牌必须拒绝
+	expiredClaims := claims
+	expiredClaims.ExpiresAt = time.Now().Add(-time.Minute).Unix()
+	expiredToken, err := SignJwt(ctx, secret, expiredClaims)
+	if err != nil {
+		t.Fatalf("SignJwt expired failed: %+v", err)
+	}
+	if _, err := ParseJwt(ctx, secret, expiredToken); err == nil {
+		t.Fatalf("ParseJwt should reject expired token")
+	}
+
+	// 非 HS256 签名算法必须拒绝
+	hs512Token, err := jwt.NewWithClaims(jwt.SigningMethodHS512, &claims).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatalf("sign HS512 failed: %+v", err)
+	}
+	if _, err := ParseJwt(ctx, secret, hs512Token); err == nil {
+		t.Fatalf("ParseJwt should reject non-HS256 algorithm")
+	}
+}
+
+func TestIntrinsicAnomalyAndPolylineSimplification(t *testing.T) {
+	badAcc := 10000.1
+	okAcc := 10000.0
+	cases := []struct {
+		name string
+		pt   *model.Point
+		want bool
+	}{
+		{"nil point", nil, true},
+		{"null island", &model.Point{Latitude: 0, Longitude: 0}, true},
+		{"lat above 90", &model.Point{Latitude: 90.5, Longitude: 121.0}, true},
+		{"lat below -90", &model.Point{Latitude: -91.0, Longitude: 121.0}, true},
+		{"lon above 180", &model.Point{Latitude: 31.0, Longitude: 181.0}, true},
+		{"NaN coord", &model.Point{Latitude: math.NaN(), Longitude: 121.0}, true},
+		{"Inf coord", &model.Point{Latitude: 31.0, Longitude: math.Inf(1)}, true},
+		{"absurd accuracy", &model.Point{Latitude: 31.2, Longitude: 121.4, Accuracy: &badAcc}, true},
+		{"valid boundary accuracy", &model.Point{Latitude: 31.2, Longitude: 121.4, Accuracy: &okAcc}, false},
+	}
+	for _, tc := range cases {
+		if got := IsIntrinsicAnomaly(tc.pt); got != tc.want {
+			t.Fatalf("%s: IsIntrinsicAnomaly=%v want=%v", tc.name, got, tc.want)
+		}
+	}
+
+	// 折线抽稀：未超上限保持原样，超出上限压缩至上限以内且保留首尾点
+	coords := make([][2]float64, 0, 500)
+	for i := 0; i < 500; i++ {
+		coords = append(coords, [2]float64{
+			121.0 + float64(i)*0.001,
+			31.0 + math.Sin(float64(i)*0.2)*0.002,
+		})
+	}
+	rawSegs := [][][2]float64{coords}
+	unchanged, didUnchanged := SimplifyMapSegments(rawSegs, 500)
+	if didUnchanged || len(unchanged[0]) != 500 {
+		t.Fatalf("expected unsimplified polyline when within limit, did=%v len=%d", didUnchanged, len(unchanged[0]))
+	}
+	simplified, didSimplified := SimplifyMapSegments(rawSegs, 120)
+	if !didSimplified || len(simplified[0]) > 120 || len(simplified[0]) < 2 {
+		t.Fatalf("expected simplified polyline <= 120 vertices, did=%v len=%d", didSimplified, len(simplified[0]))
+	}
+	if simplified[0][0] != coords[0] || simplified[0][len(simplified[0])-1] != coords[len(coords)-1] {
+		t.Fatalf("simplified polyline must preserve exact start and end coordinates")
 	}
 }
 

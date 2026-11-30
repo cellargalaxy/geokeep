@@ -1,7 +1,9 @@
 package rdb
 
 import (
+	"compress/gzip"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +68,16 @@ func TestDbInsertSelectStreamDeleteAndBackup(t *testing.T) {
 		t.Fatalf("expected 2 streamed points, got=%d", streamed)
 	}
 
+	// 校验预写日志模式与忙等待超时生效
+	var journalMode string
+	if err := db.Raw("PRAGMA journal_mode").Scan(&journalMode).Error; err != nil || !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("expected WAL journal_mode, got=%q err=%+v", journalMode, err)
+	}
+	var busyTimeout int
+	if err := db.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error; err != nil || busyTimeout != 10000 {
+		t.Fatalf("expected busy_timeout=10000, got=%d err=%+v", busyTimeout, err)
+	}
+
 	// 在线热备份 + gzip 校验 + 超限清理
 	for i := 0; i < 3; i++ {
 		if err := backup(ctx, db, backupDir); err != nil {
@@ -79,14 +91,54 @@ func TestDbInsertSelectStreamDeleteAndBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir failed: %+v", err)
 	}
+	var latestBackup string
 	gzCount := 0
 	for _, entry := range entries {
 		if strings.HasSuffix(entry.Name(), backupFileSuffix) {
 			gzCount++
+			latestBackup = filepath.Join(backupDir, entry.Name())
 		}
 	}
 	if gzCount != 2 {
 		t.Fatalf("expected 2 remaining .db.gz backups, got=%d", gzCount)
+	}
+
+	// 解压备份并重新用 SQLite 打开，核验快照数据可读且完整
+	restoredPath := filepath.Join(tmpDir, "restored.db")
+	gzFile, err := os.Open(latestBackup)
+	if err != nil {
+		t.Fatalf("open backup gz failed: %+v", err)
+	}
+	defer gzFile.Close()
+	gzReader, err := gzip.NewReader(gzFile)
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %+v", err)
+	}
+	defer gzReader.Close()
+	outFile, err := os.Create(restoredPath)
+	if err != nil {
+		t.Fatalf("create restored db failed: %+v", err)
+	}
+	if _, err := io.Copy(outFile, gzReader); err != nil {
+		_ = outFile.Close()
+		t.Fatalf("decompress backup failed: %+v", err)
+	}
+	if err := outFile.Close(); err != nil {
+		t.Fatalf("close restored db failed: %+v", err)
+	}
+	restoredDb, err := openDb(ctx, restoredPath)
+	if err != nil {
+		t.Fatalf("open restored backup db failed: %+v", err)
+	}
+	defer func() {
+		s, _ := restoredDb.DB()
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	restoredList, restoredTotal, err := selectPoints(ctx, restoredDb, model.PointInquiry{IncludeAnomaly: true})
+	if err != nil || restoredTotal != 2 || len(restoredList) != 2 {
+		t.Fatalf("restored backup content mismatch: total=%d len=%d err=%+v", restoredTotal, len(restoredList), err)
 	}
 }
 
@@ -217,6 +269,28 @@ func TestDbPaginationKeysetStreamingMarkDeleteAndIndexMigration(t *testing.T) {
 	}
 	if lightCount != 1250 {
 		t.Fatalf("expected 1250 light streamed points, got=%d", lightCount)
+	}
+
+	// 校验流式游标后续批次通过索引下界直接定位（避免退化为二次方重头扫描）
+	var planRows []struct {
+		Id      int    `gorm:"column:id"`
+		Parent  int    `gorm:"column:parent"`
+		NotUsed int    `gorm:"column:notused"`
+		Detail  string `gorm:"column:detail"`
+	}
+	if err := db.Raw(
+		"EXPLAIN QUERY PLAN SELECT id, timestamp, latitude, longitude, anomaly FROM point WHERE timestamp <= ? AND anomaly = ? AND timestamp >= ? AND (timestamp > ? OR id > ?) ORDER BY timestamp asc, id asc LIMIT 1000",
+		1700999999, false, 1700003330, 1700003330, 1002,
+	).Scan(&planRows).Error; err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %+v", err)
+	}
+	planDetails := make([]string, 0, len(planRows))
+	for _, row := range planRows {
+		planDetails = append(planDetails, row.Detail)
+	}
+	joinedPlan := strings.Join(planDetails, " | ")
+	if !strings.Contains(joinedPlan, "idx_point_anomaly_ts") || !strings.Contains(joinedPlan, "timestamp>?") {
+		t.Fatalf("expected cursor query to seek via idx_point_anomaly_ts with lower bound, got plan=%q", joinedPlan)
 	}
 
 	// 邻居正常点查询与真实删除

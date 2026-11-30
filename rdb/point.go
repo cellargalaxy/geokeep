@@ -90,23 +90,6 @@ func selectPoints(ctx context.Context, db *gorm.DB, inquiry model.PointInquiry) 
 	return list, total, nil
 }
 
-func SelectPointsRange(ctx context.Context, startTime, endTime int64, includeAnomaly bool) ([]*model.Point, error) {
-	db, err := GetDb(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return selectPointsRange(ctx, db, startTime, endTime, includeAnomaly)
-}
-func selectPointsRange(ctx context.Context, db *gorm.DB, startTime, endTime int64, includeAnomaly bool) ([]*model.Point, error) {
-	tx := applyPointTimeFilter(db.WithContext(ctx).Model(&model.Point{}), startTime, endTime, includeAnomaly)
-	var list []*model.Point
-	if err := tx.Order("timestamp asc, id asc").Find(&list).Error; err != nil {
-		logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Error("查询时段位置点，异常")
-		return nil, errors.Errorf("查询时段位置点，异常: %+v", err)
-	}
-	return list, nil
-}
-
 func SelectNeighborNormalPoints(ctx context.Context, minTs, maxTs int64, contextCount int) ([]*model.Point, error) {
 	db, err := GetDb(ctx)
 	if err != nil {
@@ -276,9 +259,14 @@ func streamPoints(ctx context.Context, db *gorm.DB, startTime, endTime int64, in
 	hasCursor := false
 
 	for {
-		tx := applyPointTimeFilter(db.WithContext(ctx).Model(&model.Point{}), startTime, endTime, includeAnomaly)
+		effectiveStart := startTime
 		if hasCursor {
-			tx = tx.Where("(timestamp > ? OR (timestamp = ? AND id > ?))", lastTs, lastTs, lastId)
+			effectiveStart = 0
+		}
+		tx := applyPointTimeFilter(db.WithContext(ctx).Model(&model.Point{}), effectiveStart, endTime, includeAnomaly)
+		if hasCursor {
+			// 用 timestamp >= lastTs 取代原始开始时间下界，确保每批通过索引直接定位到游标处，避免退化为二次方重复扫描
+			tx = tx.Where("timestamp >= ? AND (timestamp > ? OR id > ?)", lastTs, lastTs, lastId)
 		}
 		var batch []model.Point
 		if err := tx.Select(columns).

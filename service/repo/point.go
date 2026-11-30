@@ -45,13 +45,6 @@ func SelectPoints(ctx context.Context, inquiry model.PointInquiry) ([]*model.Poi
 	return rdb.SelectPoints(ctx, inquiry)
 }
 
-func SelectPointsRange(ctx context.Context, startTime, endTime int64, includeAnomaly bool) ([]*model.Point, error) {
-	if err := checkUnixRange(ctx, startTime, endTime); err != nil {
-		return nil, err
-	}
-	return rdb.SelectPointsRange(ctx, startTime, endTime, includeAnomaly)
-}
-
 func SelectNeighborNormalPoints(ctx context.Context, minTs, maxTs int64, contextCount int) ([]*model.Point, error) {
 	if err := checkUnixRange(ctx, minTs, maxTs); err != nil {
 		return nil, err

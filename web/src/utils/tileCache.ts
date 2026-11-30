@@ -5,7 +5,7 @@ const PROTOCOL_NAME = 'cached'
 const PROTOCOL_PREFIX = `${PROTOCOL_NAME}://`
 const DB_NAME = 'geokeep_tile_cache_v1'
 const STORE_NAME = 'tiles'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const TILE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const TOUCH_UPDATE_INTERVAL_MS = 60 * 60 * 1000
 const MAX_CACHED_TILES = 4000
@@ -22,6 +22,7 @@ interface CachedTileRecord {
 let registered = false
 let dbPromise: Promise<IDBDatabase | null> | null = null
 let writeCounter = 0
+let pruning = false
 const inFlight = new Map<string, Promise<ArrayBuffer>>()
 
 function openCacheDb(): Promise<IDBDatabase | null> {
@@ -35,9 +36,14 @@ function openCacheDb(): Promise<IDBDatabase | null> {
       const req = indexedDB.open(DB_NAME, DB_VERSION)
       req.onupgradeneeded = () => {
         const db = req.result
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' })
+        const store = db.objectStoreNames.contains(STORE_NAME)
+          ? req.transaction!.objectStore(STORE_NAME)
+          : db.createObjectStore(STORE_NAME, { keyPath: 'key' })
+        if (!store.indexNames.contains('touchedAt')) {
           store.createIndex('touchedAt', 'touchedAt', { unique: false })
+        }
+        if (!store.indexNames.contains('savedAt')) {
+          store.createIndex('savedAt', 'savedAt', { unique: false })
         }
       }
       req.onsuccess = () => resolve(req.result)
@@ -50,7 +56,7 @@ function openCacheDb(): Promise<IDBDatabase | null> {
 }
 
 // 统一分域名镜像（如 a/b/c.tile.opentopomap.org），避免同一张瓦片命中不同子域重复下载
-function normalizeCacheKey(url: string): string {
+export function normalizeCacheKey(url: string): string {
   return url.replace(/^https:\/\/[a-c]\.tile\.opentopomap\.org\//, 'https://tile.opentopomap.org/')
 }
 
@@ -78,6 +84,8 @@ async function readCachedBuffer(key: string): Promise<ArrayBuffer | null> {
         resolve(rec.data)
       }
       req.onerror = () => resolve(null)
+      tx.onerror = () => resolve(null)
+      tx.onabort = () => resolve(null)
     } catch {
       resolve(null)
     }
@@ -96,6 +104,7 @@ async function touchCachedRecord(db: IDBDatabase, rec: CachedTileRecord, now: nu
       } satisfies CachedTileRecord)
       tx.oncomplete = () => resolve()
       tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
     } catch {
       resolve()
     }
@@ -118,6 +127,7 @@ async function writeCachedBuffer(key: string, data: ArrayBuffer): Promise<void> 
       tx.objectStore(STORE_NAME).put(record)
       tx.oncomplete = () => resolve()
       tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
     } catch {
       resolve()
     }
@@ -129,23 +139,25 @@ async function writeCachedBuffer(key: string, data: ArrayBuffer): Promise<void> 
 }
 
 async function pruneOldTiles(db: IDBDatabase): Promise<void> {
+  if (pruning) return
+  pruning = true
   try {
-    const now = Date.now()
-    // 优先清除超过有效期的过期瓦片，再按最近访问时间淘汰最久未用条目
+    const cutoff = Date.now() - TILE_TTL_MS
+    // 优先通过写入时间索引只读主键清理过期瓦片，避免把瓦片二进制数据反序列化到主线程
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
-      const cursorReq = tx.objectStore(STORE_NAME).openCursor()
+      const store = tx.objectStore(STORE_NAME)
+      const savedIndex = store.index('savedAt')
+      const cursorReq = savedIndex.openKeyCursor(IDBKeyRange.upperBound(cutoff, true))
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result
         if (!cursor) return
-        const rec = cursor.value as CachedTileRecord
-        if (now - rec.savedAt > TILE_TTL_MS) {
-          cursor.delete()
-        }
+        store.delete(cursor.primaryKey)
         cursor.continue()
       }
       tx.oncomplete = () => resolve()
       tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
     })
 
     const count = await new Promise<number>((resolve) => {
@@ -153,27 +165,32 @@ async function pruneOldTiles(db: IDBDatabase): Promise<void> {
       const req = tx.objectStore(STORE_NAME).count()
       req.onsuccess = () => resolve(req.result)
       req.onerror = () => resolve(0)
+      tx.onabort = () => resolve(0)
     })
     if (count <= MAX_CACHED_TILES) return
 
     const toDelete = Math.max(PRUNE_BATCH_SIZE, count - MAX_CACHED_TILES)
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
-      const index = tx.objectStore(STORE_NAME).index('touchedAt')
+      const store = tx.objectStore(STORE_NAME)
+      const index = store.index('touchedAt')
       let deleted = 0
-      const cursorReq = index.openCursor()
+      const cursorReq = index.openKeyCursor()
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result
         if (!cursor || deleted >= toDelete) return
-        cursor.delete()
+        store.delete(cursor.primaryKey)
         deleted++
         cursor.continue()
       }
       tx.oncomplete = () => resolve()
       tx.onerror = () => resolve()
+      tx.onabort = () => resolve()
     })
   } catch {
     // 清理异常不影响主流程
+  } finally {
+    pruning = false
   }
 }
 

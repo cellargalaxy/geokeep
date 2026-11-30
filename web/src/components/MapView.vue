@@ -32,7 +32,7 @@ let styleLoaded = false
 let pendingCameraTransition: 'to3d' | 'to2d' | null = null
 let didInitialFit = false
 let pendingFitAfterLoad = false
-let lastHandledFitTrigger = 0
+let lastHandledFitTrigger = props.fitTrigger
 
 // 3D 视角状态（与地图手势双向同步）
 const cameraPitch = ref(props.mapType === 'satellite3d' ? Math.max(props.initialViewport?.pitch ?? 58, 0) : 0)
@@ -55,11 +55,20 @@ function normalizeBearing(deg: number): number {
   return Math.round(val)
 }
 
+function isValidRenderCoord(pt: Pick<PointItem, 'latitude' | 'longitude'>): boolean {
+  return (
+    Number.isFinite(pt.latitude) &&
+    Number.isFinite(pt.longitude) &&
+    pt.latitude >= -90 &&
+    pt.latitude <= 90 &&
+    pt.longitude >= -180 &&
+    pt.longitude <= 180
+  )
+}
+
 const playbackPoints = computed<PointItem[]>(() => {
-  if (props.showAnomalies) {
-    return props.points
-  }
-  return props.points.filter((pt) => !pt.anomaly)
+  const list = props.showAnomalies ? props.points : props.points.filter((pt) => !pt.anomaly)
+  return list.filter(isValidRenderCoord)
 })
 
 const currentPoint = computed<PointItem | null>(() => {
@@ -104,7 +113,7 @@ function buildPointsGeoJson(onlyAnomaly: boolean): GeoJSON.FeatureCollection {
   return {
     type: 'FeatureCollection',
     features: props.points
-      .filter((pt) => pt.anomaly === onlyAnomaly)
+      .filter((pt) => pt.anomaly === onlyAnomaly && isValidRenderCoord(pt))
       .map((pt) => ({
         type: 'Feature',
         properties: {
@@ -285,8 +294,10 @@ function updatePlaybackMarker(forceFollow = false) {
 
 function fitToData() {
   if (!map || !styleLoaded || props.points.length === 0) return
-  const list = props.showAnomalies ? props.points : props.points.filter((pt) => !pt.anomaly)
-  const target = list.length > 0 ? list : props.points
+  const renderable = props.points.filter(isValidRenderCoord)
+  if (renderable.length === 0) return
+  const list = props.showAnomalies ? renderable : renderable.filter((pt) => !pt.anomaly)
+  const target = list.length > 0 ? list : renderable
   let minLng = Infinity
   let maxLng = -Infinity
   let minLat = Infinity
@@ -586,8 +597,15 @@ watch(
 watch(
   () => props.fitTrigger,
   (next) => {
+    if (next === lastHandledFitTrigger) return
     lastHandledFitTrigger = next
-    pendingFitAfterLoad = true
+    if (map && styleLoaded && props.points.length > 0) {
+      pendingFitAfterLoad = false
+      didInitialFit = true
+      fitToData()
+    } else {
+      pendingFitAfterLoad = true
+    }
   },
 )
 

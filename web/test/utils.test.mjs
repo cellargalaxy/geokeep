@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import test from 'node:test'
 import { parseTrackText } from '../src/utils/parsers.ts'
 import { hashPasswordOffline, pbkdf2Sha256Fallback } from '../src/utils/password.ts'
+import { normalizeCacheKey, transformTileRequest } from '../src/utils/tileCache.ts'
 
 // 为 Node 环境提供最小 GPX DOMParser 适配器，验证浏览器解析核心逻辑与缺失属性边界
 class MiniXmlElement {
@@ -178,4 +179,36 @@ test('offline PBKDF2-SHA256 matches Node crypto and shared Go verification vecto
     .pbkdf2Sync('GeoKeep#2026', Buffer.from(parts[2], 'hex'), 100000, 32, 'sha256')
     .toString('hex')
   assert.equal(parts[3], expected)
+})
+
+test('tileCache normalizes OpenTopoMap mirrors and intercepts only cacheable HTTPS resources', () => {
+  assert.equal(
+    normalizeCacheKey('https://a.tile.opentopomap.org/14/12870/6706.png'),
+    'https://tile.opentopomap.org/14/12870/6706.png',
+  )
+  assert.equal(
+    normalizeCacheKey('https://c.tile.opentopomap.org/14/12870/6706.png'),
+    'https://tile.opentopomap.org/14/12870/6706.png',
+  )
+  assert.equal(
+    normalizeCacheKey('https://tiles.mapterhorn.com/12/3200/1600.webp'),
+    'https://tiles.mapterhorn.com/12/3200/1600.webp',
+  )
+
+  assert.deepEqual(
+    transformTileRequest('https://tiles.mapterhorn.com/12/3200/1600.webp', 'Tile'),
+    { url: 'cached://https://tiles.mapterhorn.com/12/3200/1600.webp' },
+  )
+  assert.deepEqual(
+    transformTileRequest('https://tiles.openfreemap.org/fonts/Noto/0-255.pbf', 'Glyphs'),
+    { url: 'cached://https://tiles.openfreemap.org/fonts/Noto/0-255.pbf' },
+  )
+  assert.deepEqual(
+    transformTileRequest('https://tiles.openfreemap.org/styles/liberty', 'Style'),
+    { url: 'https://tiles.openfreemap.org/styles/liberty' },
+  )
+  assert.deepEqual(
+    transformTileRequest('http://127.0.0.1:7678/api/points/map', 'Tile'),
+    { url: 'http://127.0.0.1:7678/api/points/map' },
+  )
 })
