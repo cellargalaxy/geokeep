@@ -20,8 +20,10 @@ const viewYear = ref(initial.getFullYear())
 const viewMonth = ref(initial.getMonth() + 1)
 const activeDates = ref<Set<string>>(new Set())
 const loading = ref(false)
+let calendarReqSeq = 0
 
 async function loadActiveDates() {
+  const seq = ++calendarReqSeq
   loading.value = true
   try {
     const tzOffsetMin = -new Date().getTimezoneOffset()
@@ -31,11 +33,15 @@ async function loadActiveDates() {
       tz_offset_min: tzOffsetMin,
       include_anomaly: props.includeAnomaly,
     })
+    if (seq !== calendarReqSeq) return
     activeDates.value = new Set(res.dates ?? [])
   } catch {
+    if (seq !== calendarReqSeq) return
     activeDates.value = new Set()
   } finally {
-    loading.value = false
+    if (seq === calendarReqSeq) {
+      loading.value = false
+    }
   }
 }
 

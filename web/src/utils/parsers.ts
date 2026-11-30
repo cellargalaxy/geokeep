@@ -6,7 +6,11 @@ export interface ParsedTrackFile {
 }
 
 export async function parseTrackFile(file: File): Promise<ParsedTrackFile> {
-  const text = (await file.text()).trim()
+  return parseTrackText(await file.text())
+}
+
+export function parseTrackText(rawText: string): ParsedTrackFile {
+  const text = rawText.trim()
   if (!text) {
     throw new Error('Empty file')
   }
@@ -36,30 +40,21 @@ function parseGpxText(text: string): PointInput[] {
   const nodes = doc.querySelectorAll('trkpt, rtept, wpt')
   const points: PointInput[] = []
   nodes.forEach((node) => {
-    const lat = Number(node.getAttribute('lat'))
-    const lon = Number(node.getAttribute('lon'))
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return
+    const lat = toFiniteNumber(node.getAttribute('lat'))
+    const lon = toFiniteNumber(node.getAttribute('lon'))
+    if (lat === undefined || lon === undefined) return
 
     const timeText = node.querySelector('time')?.textContent?.trim()
     const ts = parseTimestamp(timeText)
     if (!ts) return
 
     const point: PointInput = { timestamp: ts, latitude: lat, longitude: lon }
-    const eleText = node.querySelector('ele')?.textContent?.trim()
-    if (eleText !== undefined && eleText !== '') {
-      const ele = Number(eleText)
-      if (Number.isFinite(ele)) point.altitude = ele
-    }
-    const speedText = node.querySelector('speed')?.textContent?.trim()
-    if (speedText !== undefined && speedText !== '') {
-      const speed = Number(speedText)
-      if (Number.isFinite(speed) && speed >= 0) point.speed = speed
-    }
-    const accText = node.querySelector('accuracy')?.textContent?.trim()
-    if (accText !== undefined && accText !== '') {
-      const acc = Number(accText)
-      if (Number.isFinite(acc) && acc >= 0) point.accuracy = acc
-    }
+    const ele = toFiniteNumber(node.querySelector('ele')?.textContent)
+    if (ele !== undefined) point.altitude = ele
+    const speed = toFiniteNumber(node.querySelector('speed')?.textContent)
+    if (speed !== undefined && speed >= 0) point.speed = speed
+    const acc = toFiniteNumber(node.querySelector('accuracy')?.textContent)
+    if (acc !== undefined && acc >= 0) point.accuracy = acc
     points.push(point)
   })
   return points
@@ -94,13 +89,14 @@ function parseGeojsonText(text: string): PointInput[] {
     if (geom.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
       const ts = extractTimestamp(props)
       if (!ts) continue
-      const lon = Number(geom.coordinates[0])
-      const lat = Number(geom.coordinates[1])
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue
+      const lon = toFiniteNumber(geom.coordinates[0])
+      const lat = toFiniteNumber(geom.coordinates[1])
+      if (lat === undefined || lon === undefined) continue
 
       const point: PointInput = { timestamp: ts, latitude: lat, longitude: lon }
-      if (geom.coordinates.length >= 3 && Number.isFinite(Number(geom.coordinates[2]))) {
-        point.altitude = Number(geom.coordinates[2])
+      if (geom.coordinates.length >= 3) {
+        const coordAlt = toFiniteNumber(geom.coordinates[2])
+        if (coordAlt !== undefined) point.altitude = coordAlt
       }
       const propAlt = toFiniteNumber(props.altitude ?? props.ele)
       if (propAlt !== undefined) point.altitude = propAlt
@@ -115,13 +111,14 @@ function parseGeojsonText(text: string): PointInput[] {
       for (let i = 0; i < geom.coordinates.length && i < coordTimes.length; i++) {
         const coord = geom.coordinates[i] as unknown[]
         if (!Array.isArray(coord) || coord.length < 2) continue
-        const lon = Number(coord[0])
-        const lat = Number(coord[1])
+        const lon = toFiniteNumber(coord[0])
+        const lat = toFiniteNumber(coord[1])
         const ts = parseTimestamp(coordTimes[i])
-        if (!Number.isFinite(lat) || !Number.isFinite(lon) || !ts) continue
+        if (lat === undefined || lon === undefined || !ts) continue
         const point: PointInput = { timestamp: ts, latitude: lat, longitude: lon }
-        if (coord.length >= 3 && Number.isFinite(Number(coord[2]))) {
-          point.altitude = Number(coord[2])
+        if (coord.length >= 3) {
+          const coordAlt = toFiniteNumber(coord[2])
+          if (coordAlt !== undefined) point.altitude = coordAlt
         }
         points.push(point)
       }
@@ -162,7 +159,15 @@ function parseTimestamp(raw: unknown): number | null {
 }
 
 function toFiniteNumber(raw: unknown): number | undefined {
-  if (raw === undefined || raw === null || raw === '') return undefined
-  const num = Number(raw)
-  return Number.isFinite(num) ? num : undefined
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return undefined
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    const num = Number(trimmed)
+    return Number.isFinite(num) ? num : undefined
+  }
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : undefined
+  }
+  return undefined
 }

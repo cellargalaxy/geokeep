@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -72,6 +73,10 @@ func ReportOwntracks(c *gin.Context) {
 		return
 	}
 	if err := service.IngestOwntracks(ctx, body); err != nil {
+		if errors.Is(err, service.ErrInvalidPayload) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -89,6 +94,10 @@ func ReportOverland(c *gin.Context) {
 		return
 	}
 	if err := service.IngestOverland(ctx, body); err != nil {
+		if errors.Is(err, service.ErrInvalidPayload) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -110,7 +119,17 @@ func ReportTraccar(c *gin.Context) {
 	var body []byte
 	contentType := strings.ToLower(c.GetHeader("Content-Type"))
 	if strings.Contains(contentType, "application/x-www-form-urlencoded") || strings.Contains(contentType, "multipart/form-data") {
-		_ = c.Request.ParseForm()
+		var parseErr error
+		if strings.Contains(contentType, "multipart/form-data") {
+			parseErr = c.Request.ParseMultipartForm(maxSingleReportBytes)
+		} else {
+			parseErr = c.Request.ParseForm()
+		}
+		if parseErr != nil {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": parseErr}).Warn("Traccar 上报，解析表单异常")
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
 		for key, values := range c.Request.PostForm {
 			if len(values) > 0 {
 				params[key] = values[0]

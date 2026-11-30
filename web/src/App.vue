@@ -63,6 +63,9 @@ const mapStats = ref<PointStats>({
   duration_seconds: 0,
   simplified: false,
 })
+const fitTrigger = ref(0)
+let mapReqSeq = 0
+let tableReqSeq = 0
 
 const tableLoading = ref(false)
 const tableList = ref<PointItem[]>([])
@@ -101,7 +104,11 @@ const timeRange = computed<{ start: number; end: number }>(() => {
     }
   }
   const s = customStart.value ? Math.floor(new Date(customStart.value).getTime() / 1000) : 0
-  const e = customEnd.value ? Math.floor(new Date(customEnd.value).getTime() / 1000) : 0
+  // datetime-local 默认只精确到分钟，补齐到第 59 秒避免漏掉结束分钟内的位置点
+  const endRaw = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(customEnd.value)
+    ? `${customEnd.value}:59`
+    : customEnd.value
+  const e = endRaw ? Math.floor(new Date(endRaw).getTime() / 1000) : 0
   return {
     start: Number.isFinite(s) ? s : 0,
     end: Number.isFinite(e) ? e : 0,
@@ -157,6 +164,7 @@ async function handleLogout() {
 
 async function loadMapData() {
   if (!user.value) return
+  const seq = ++mapReqSeq
   mapLoading.value = true
   try {
     const res = await apiQueryMap({
@@ -164,18 +172,23 @@ async function loadMapData() {
       end_time: timeRange.value.end,
       include_anomaly: prefs.showAnomalies,
     })
+    if (seq !== mapReqSeq) return
     mapPoints.value = res.points ?? []
     mapSegments.value = res.segments ?? []
     mapStats.value = res.stats
   } catch (err) {
+    if (seq !== mapReqSeq) return
     handleApiError(err)
   } finally {
-    mapLoading.value = false
+    if (seq === mapReqSeq) {
+      mapLoading.value = false
+    }
   }
 }
 
 async function loadTableData() {
   if (!user.value) return
+  const seq = ++tableReqSeq
   tableLoading.value = true
   try {
     const res = await apiSelectPoints({
@@ -186,12 +199,16 @@ async function loadTableData() {
       page: tablePage.value,
       page_size: tablePageSize,
     })
+    if (seq !== tableReqSeq) return
     tableList.value = res.list ?? []
     tableTotal.value = res.total ?? 0
   } catch (err) {
+    if (seq !== tableReqSeq) return
     handleApiError(err)
   } finally {
-    tableLoading.value = false
+    if (seq === tableReqSeq) {
+      tableLoading.value = false
+    }
   }
 }
 
@@ -235,11 +252,27 @@ function triggerExport(format: ExportFormat) {
   document.body.removeChild(link)
 }
 
+function applyCustomRange() {
+  tablePage.value = 1
+  fitTrigger.value++
+  void refreshCurrentView()
+}
+
+function onImportUnauthorized() {
+  showImportModal.value = false
+  user.value = null
+}
+
 async function handleDeleteIds(ids: number[]) {
   try {
     const res = await apiDeletePoints(ids)
     showToast(t(prefs.lang, 'deletedDone', { count: res.deleted }))
     await loadTableData()
+    // 删空末页后自动回退到有效末页，避免停留在空白越界页码
+    if (tableList.value.length === 0 && tablePage.value > 1) {
+      tablePage.value = Math.max(1, Math.ceil(tableTotal.value / tablePageSize))
+      await loadTableData()
+    }
   } catch (err) {
     handleApiError(err)
   }
@@ -258,7 +291,13 @@ watch(
   { deep: true },
 )
 
-watch([viewMode, filterMode, selectedDate, selectedMonth, () => prefs.showAnomalies, sortOrder], () => {
+watch([filterMode, selectedDate, selectedMonth], () => {
+  tablePage.value = 1
+  fitTrigger.value++
+  void refreshCurrentView()
+})
+
+watch([viewMode, () => prefs.showAnomalies, sortOrder], () => {
   tablePage.value = 1
   void refreshCurrentView()
 })
@@ -385,7 +424,7 @@ onMounted(async () => {
             <input v-model="customStart" type="datetime-local" class="input input-sm" />
             <span>—</span>
             <input v-model="customEnd" type="datetime-local" class="input input-sm" />
-            <button class="btn btn-primary btn-sm" @click="refreshCurrentView">
+            <button class="btn btn-primary btn-sm" @click="applyCustomRange">
               {{ t(prefs.lang, 'apply') }}
             </button>
           </div>
@@ -476,6 +515,7 @@ onMounted(async () => {
           :segments="mapSegments"
           :stats="mapStats"
           :initial-viewport="prefs.viewport"
+          :fit-trigger="fitTrigger"
           :loading="mapLoading"
           @viewport-change="onViewportChange"
         />
@@ -502,6 +542,7 @@ onMounted(async () => {
       :lang="prefs.lang"
       @close="showImportModal = false"
       @imported="refreshCurrentView"
+      @unauthorized="onImportUnauthorized"
     />
 
     <div v-if="toastMessage" class="toast">{{ toastMessage }}</div>

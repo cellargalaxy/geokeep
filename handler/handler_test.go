@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -217,5 +218,268 @@ func TestThirdPartyReportsAndBanIsolation(t *testing.T) {
 	engine.ServeHTTP(trRec, trReq)
 	if trRec.Code != http.StatusOK || strings.TrimSpace(trRec.Body.String()) != "[]" {
 		t.Fatalf("unexpected traccar point resp: code=%d body=%s", trRec.Code, trRec.Body.String())
+	}
+}
+
+func TestPointsEndpointsRealtimeDelayedCatchAndLogout(t *testing.T) {
+	engine, cfg, writePass, _ := setupTestEnv(t)
+	writeCookie := loginAndGetCookie(t, engine, "admin", writePass)
+
+	// 1. 实时单点上报延迟收网：P1 -> P2 -> Spike -> P3，P3 到达后补标 Spike 为异常
+	otPoints := []string{
+		`{"_type":"location","lat":31.2300,"lon":121.4700,"tst":1700000000}`,
+		`{"_type":"location","lat":31.2305,"lon":121.4705,"tst":1700000060}`,
+		`{"_type":"location","lat":31.5800,"lon":121.8200,"tst":1700000120}`, // spike
+		`{"_type":"location","lat":31.2310,"lon":121.4710,"tst":1700000180}`,
+		`{"_type":"transition","lat":31.9999,"lon":121.9999,"tst":1700000200}`, // non-location ignored
+	}
+	for _, payload := range otPoints {
+		req := httptest.NewRequest(http.MethodPost, config.PathReportOwntracks, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+cfg.WriteUser.ApiKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("owntracks upload failed: code=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. 地图查询接口验证分段与统计（含异常点共 4 点，正常 3 点，异常 1 点）
+	mapReq := httptest.NewRequest(http.MethodPost, config.PathPointMap,
+		strings.NewReader(`{"start_time":1699999900,"end_time":1700001000,"include_anomaly":true}`))
+	mapReq.Header.Set("Content-Type", "application/json")
+	mapReq.AddCookie(writeCookie)
+	mapRec := httptest.NewRecorder()
+	engine.ServeHTTP(mapRec, mapReq)
+	var mapEnv struct {
+		Code int                `json:"code"`
+		Data model.PointMapResp `json:"data"`
+	}
+	if err := json.Unmarshal(mapRec.Body.Bytes(), &mapEnv); err != nil || mapEnv.Code != 200 {
+		t.Fatalf("query map failed: %s", mapRec.Body.String())
+	}
+	if mapEnv.Data.Stats.PointCount != 4 || mapEnv.Data.Stats.NormalCount != 3 || mapEnv.Data.Stats.AnomalyCount != 1 {
+		t.Fatalf("unexpected map stats: %+v", mapEnv.Data.Stats)
+	}
+	if len(mapEnv.Data.Segments) != 1 || len(mapEnv.Data.Segments[0]) != 3 {
+		t.Fatalf("expected 1 normal segment with 3 vertices, got=%+v", mapEnv.Data.Segments)
+	}
+
+	// 3. 表格分页查询接口与排序校验
+	selReq := httptest.NewRequest(http.MethodPost, config.PathPointSelect,
+		strings.NewReader(`{"include_anomaly":true,"sort":"timestamp asc","page":1,"page_size":2}`))
+	selReq.Header.Set("Content-Type", "application/json")
+	selReq.AddCookie(writeCookie)
+	selRec := httptest.NewRecorder()
+	engine.ServeHTTP(selRec, selReq)
+	var selEnv struct {
+		Code int                   `json:"code"`
+		Data model.PointSelectResp `json:"data"`
+	}
+	if err := json.Unmarshal(selRec.Body.Bytes(), &selEnv); err != nil || selEnv.Code != 200 {
+		t.Fatalf("select points failed: %s", selRec.Body.String())
+	}
+	if selEnv.Data.Total != 4 || len(selEnv.Data.List) != 2 {
+		t.Fatalf("unexpected select resp: total=%d len=%d", selEnv.Data.Total, len(selEnv.Data.List))
+	}
+
+	// 4. 日历高亮接口（UTC+8 归日为 2023-11-15）与非法月份拦截
+	calReq := httptest.NewRequest(http.MethodPost, config.PathPointCalendar,
+		strings.NewReader(`{"year":2023,"month":11,"tz_offset_min":480,"include_anomaly":false}`))
+	calReq.Header.Set("Content-Type", "application/json")
+	calReq.AddCookie(writeCookie)
+	calRec := httptest.NewRecorder()
+	engine.ServeHTTP(calRec, calReq)
+	if !strings.Contains(calRec.Body.String(), `"2023-11-15"`) {
+		t.Fatalf("expected 2023-11-15 in calendar resp: %s", calRec.Body.String())
+	}
+
+	badCalReq := httptest.NewRequest(http.MethodPost, config.PathPointCalendar,
+		strings.NewReader(`{"year":2023,"month":13,"tz_offset_min":480}`))
+	badCalReq.Header.Set("Content-Type", "application/json")
+	badCalReq.AddCookie(writeCookie)
+	badCalRec := httptest.NewRecorder()
+	engine.ServeHTTP(badCalRec, badCalReq)
+	if strings.Contains(badCalRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected invalid month rejected, got=%s", badCalRec.Body.String())
+	}
+
+	// 5. GeoJSON 流式导出往返校验 + 非法时间范围前置拦截返回 400（不写出半截文件）
+	geoReq := httptest.NewRequest(http.MethodGet, config.PathPointExport+"?format=geojson&include_anomaly=false", nil)
+	geoReq.AddCookie(writeCookie)
+	geoRec := httptest.NewRecorder()
+	engine.ServeHTTP(geoRec, geoReq)
+	if geoRec.Code != http.StatusOK {
+		t.Fatalf("geojson export failed: code=%d", geoRec.Code)
+	}
+	geoParsed, err := tool.ParseGeojson(geoRec.Body)
+	if err != nil || len(geoParsed) != 3 {
+		t.Fatalf("exported geojson mismatch: len=%d err=%+v", len(geoParsed), err)
+	}
+
+	badExpReq := httptest.NewRequest(http.MethodGet, config.PathPointExport+"?format=gpx&start_time=2000&end_time=1000", nil)
+	badExpReq.AddCookie(writeCookie)
+	badExpRec := httptest.NewRecorder()
+	engine.ServeHTTP(badExpRec, badExpReq)
+	if badExpRec.Code != http.StatusBadRequest || strings.Contains(badExpRec.Body.String(), "<gpx") {
+		t.Fatalf("expected 400 JSON without GPX header for invalid export range, got code=%d body=%s", badExpRec.Code, badExpRec.Body.String())
+	}
+
+	// 6. 重复导入固有异常点（0,0）不应虚高统计异常数
+	dupZeroBody := `{"points":[{"timestamp":1700000500,"latitude":0,"longitude":0}]}`
+	firstZero := httptest.NewRequest(http.MethodPost, config.PathPointBatch, strings.NewReader(dupZeroBody))
+	firstZero.Header.Set("Content-Type", "application/json")
+	firstZero.AddCookie(writeCookie)
+	firstZeroRec := httptest.NewRecorder()
+	engine.ServeHTTP(firstZeroRec, firstZero)
+	if !strings.Contains(firstZeroRec.Body.String(), `"inserted":1`) || !strings.Contains(firstZeroRec.Body.String(), `"anomalies":1`) {
+		t.Fatalf("expected first zero-point anomalies=1, got=%s", firstZeroRec.Body.String())
+	}
+
+	secondZero := httptest.NewRequest(http.MethodPost, config.PathPointBatch, strings.NewReader(dupZeroBody))
+	secondZero.Header.Set("Content-Type", "application/json")
+	secondZero.AddCookie(writeCookie)
+	secondZeroRec := httptest.NewRecorder()
+	engine.ServeHTTP(secondZeroRec, secondZero)
+	if !strings.Contains(secondZeroRec.Body.String(), `"inserted":0`) || !strings.Contains(secondZeroRec.Body.String(), `"anomalies":0`) {
+		t.Fatalf("expected duplicate zero-point anomalies=0, got=%s", secondZeroRec.Body.String())
+	}
+
+	// 7. 读写用户真实批量删除
+	delBody := fmt.Sprintf(`{"ids":[%d]}`, selEnv.Data.List[0].Id)
+	delReq := httptest.NewRequest(http.MethodPost, config.PathPointDelete, strings.NewReader(delBody))
+	delReq.Header.Set("Content-Type", "application/json")
+	delReq.AddCookie(writeCookie)
+	delRec := httptest.NewRecorder()
+	engine.ServeHTTP(delRec, delReq)
+	if !strings.Contains(delRec.Body.String(), `"deleted":1`) {
+		t.Fatalf("expected deleted=1, got=%s", delRec.Body.String())
+	}
+
+	// 8. 退出登录清理 Cookie
+	logoutReq := httptest.NewRequest(http.MethodPost, config.PathAuthLogout, nil)
+	logoutRec := httptest.NewRecorder()
+	engine.ServeHTTP(logoutRec, logoutReq)
+	cleared := false
+	for _, cookie := range logoutRec.Result().Cookies() {
+		if cookie.Name == config.AuthCookieKey && cookie.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("expected logout to clear auth cookie")
+	}
+}
+
+func TestThirdPartyProtocolsEdgeCasesRedactionAndReportBan(t *testing.T) {
+	engine, cfg, writePass, _ := setupTestEnv(t)
+
+	// 1. 请求日志 URI 脱敏校验
+	redacted := redactRequestURI("/api/v1/traccar/points?id=p1&api_key=secret123&token=tok456&lat=31.2")
+	if strings.Contains(redacted, "secret123") || strings.Contains(redacted, "tok456") || !strings.Contains(redacted, "lat=31.2") {
+		t.Fatalf("unexpected redacted uri: %s", redacted)
+	}
+
+	// 2. OwnTracks / Overland 非法 JSON 返回 400 而非 500
+	badOt := httptest.NewRequest(http.MethodPost, config.PathReportOwntracks, strings.NewReader(`{bad json`))
+	badOt.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	badOtRec := httptest.NewRecorder()
+	engine.ServeHTTP(badOtRec, badOt)
+	if badOtRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed OwnTracks JSON, got=%d", badOtRec.Code)
+	}
+
+	badOl := httptest.NewRequest(http.MethodPost, config.PathReportOverland, strings.NewReader(`{bad json`))
+	badOl.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	badOlRec := httptest.NewRecorder()
+	engine.ServeHTTP(badOlRec, badOl)
+	if badOlRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed Overland JSON, got=%d", badOlRec.Code)
+	}
+
+	// 3. Overland 历史停留补报过滤（departure_date 为过去年份时跳过，4001 年保留）
+	visitPayload := `{"locations":[
+		{"type":"Feature","geometry":{"type":"Point","coordinates":[121.40,31.20]},"properties":{"timestamp":"2023-11-15T01:00:00Z","action":"visit","departure_date":"2023-11-15T00:30:00Z"}},
+		{"type":"Feature","geometry":{"type":"Point","coordinates":[121.41,31.21]},"properties":{"timestamp":"2023-11-15T01:05:00Z","action":"visit","departure_date":"4001-01-01T00:00:00Z"}}
+	]}`
+	olVisit := httptest.NewRequest(http.MethodPost, config.PathReportOverland, strings.NewReader(visitPayload))
+	olVisit.Header.Set("Authorization", "Bearer "+cfg.WriteUser.ApiKey)
+	olVisitRec := httptest.NewRecorder()
+	engine.ServeHTTP(olVisitRec, olVisit)
+	if olVisitRec.Code != http.StatusCreated {
+		t.Fatalf("overland visit payload failed: code=%d body=%s", olVisitRec.Code, olVisitRec.Body.String())
+	}
+
+	// 4. Traccar 多格式兼容：JSON location.coords + 表单 POST + latitude/lng 别名
+	trJson := httptest.NewRequest(http.MethodPost, config.PathReportTraccar,
+		strings.NewReader(`{"location":{"timestamp":"2023-11-15T02:00:00Z","coords":{"latitude":31.22,"longitude":121.42,"speed":10,"altitude":20,"accuracy":5}}}`))
+	trJson.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	trJson.Header.Set("Content-Type", "application/json")
+	trJsonRec := httptest.NewRecorder()
+	engine.ServeHTTP(trJsonRec, trJson)
+	if trJsonRec.Code != http.StatusOK {
+		t.Fatalf("traccar json failed: code=%d body=%s", trJsonRec.Code, trJsonRec.Body.String())
+	}
+
+	trForm := httptest.NewRequest(http.MethodPost, config.PathReportTraccar,
+		strings.NewReader("id=dev1&latitude=31.23&lng=121.43&timestamp=1700014000"))
+	trForm.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	trForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	trFormRec := httptest.NewRecorder()
+	engine.ServeHTTP(trFormRec, trForm)
+	if trFormRec.Code != http.StatusOK {
+		t.Fatalf("traccar form failed: code=%d body=%s", trFormRec.Code, trFormRec.Body.String())
+	}
+
+	// 5. Overland 单次上报超过 10000 点自动分批成功（不卡死手机队列）
+	var sb strings.Builder
+	sb.WriteString(`{"locations":[`)
+	for i := 0; i < 10100; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"type":"Feature","geometry":{"type":"Point","coordinates":[%.6f,%.6f]},"properties":{"timestamp":%d}}`,
+			121.50+float64(i)*0.00001, 31.30, 1700100000+i*5)
+	}
+	sb.WriteString(`]}`)
+	bigOl := httptest.NewRequest(http.MethodPost, config.PathReportOverland, strings.NewReader(sb.String()))
+	bigOl.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	bigOlRec := httptest.NewRecorder()
+	engine.ServeHTTP(bigOlRec, bigOl)
+	if bigOlRec.Code != http.StatusCreated {
+		t.Fatalf("overland >10000 points chunked ingest failed: code=%d body=%s", bigOlRec.Code, bigOlRec.Body.String())
+	}
+
+	// 验证落库总数：1 (未离开visit) + 2 (traccar) + 10100 (overland) = 10103
+	writeCookie := loginAndGetCookie(t, engine, "admin", writePass)
+	selReq := httptest.NewRequest(http.MethodPost, config.PathPointSelect, strings.NewReader(`{"include_anomaly":true,"page":1,"page_size":10}`))
+	selReq.Header.Set("Content-Type", "application/json")
+	selReq.AddCookie(writeCookie)
+	selRec := httptest.NewRecorder()
+	engine.ServeHTTP(selRec, selReq)
+	var selEnv struct {
+		Code int                   `json:"code"`
+		Data model.PointSelectResp `json:"data"`
+	}
+	if err := json.Unmarshal(selRec.Body.Bytes(), &selEnv); err != nil || selEnv.Data.Total != 10103 {
+		t.Fatalf("expected total=10103 (historical visit filtered), got=%d body=%s", selEnv.Data.Total, selRec.Body.String())
+	}
+
+	// 6. 上报密钥连续失败触发独立限流 429
+	for i := 0; i < cfg.ReportFailLimit; i++ {
+		badKeyReq := httptest.NewRequest(http.MethodPost, config.PathReportOwntracks, strings.NewReader(`{}`))
+		badKeyReq.Header.Set("X-API-Key", "wrong-key")
+		badKeyRec := httptest.NewRecorder()
+		engine.ServeHTTP(badKeyRec, badKeyReq)
+		if badKeyRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 before report ban, got=%d", badKeyRec.Code)
+		}
+	}
+	bannedRep := httptest.NewRequest(http.MethodPost, config.PathReportOwntracks, strings.NewReader(`{}`))
+	bannedRep.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	bannedRepRec := httptest.NewRecorder()
+	engine.ServeHTTP(bannedRepRec, bannedRep)
+	if bannedRepRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after report ban limit, got=%d", bannedRepRec.Code)
 	}
 }

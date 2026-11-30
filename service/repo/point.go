@@ -90,13 +90,20 @@ func SelectActiveDates(ctx context.Context, startTime, endTime int64, tzOffsetMi
 }
 
 func StreamPoints(ctx context.Context, startTime, endTime int64, includeAnomaly bool, handle func(point *model.Point) error) error {
-	if err := checkUnixRange(ctx, startTime, endTime); err != nil {
+	if err := CheckUnixRange(ctx, startTime, endTime); err != nil {
 		return err
 	}
 	return rdb.StreamPoints(ctx, startTime, endTime, includeAnomaly, handle)
 }
 
-func checkUnixRange(ctx context.Context, startTime, endTime int64) error {
+func StreamLightPoints(ctx context.Context, startTime, endTime int64, includeAnomaly bool, handle func(point *model.Point) error) error {
+	if err := CheckUnixRange(ctx, startTime, endTime); err != nil {
+		return err
+	}
+	return rdb.StreamLightPoints(ctx, startTime, endTime, includeAnomaly, handle)
+}
+
+func CheckUnixRange(ctx context.Context, startTime, endTime int64) error {
 	if startTime < 0 || endTime < 0 {
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"startTime": startTime, "endTime": endTime}).Warn("校验时间范围，时间戳不能为负")
 		return errors.Errorf("校验时间范围，时间戳不能为负")
@@ -106,4 +113,8 @@ func checkUnixRange(ctx context.Context, startTime, endTime int64) error {
 		return errors.Errorf("校验时间范围，开始时间晚于结束时间")
 	}
 	return nil
+}
+
+func checkUnixRange(ctx context.Context, startTime, endTime int64) error {
+	return CheckUnixRange(ctx, startTime, endTime)
 }

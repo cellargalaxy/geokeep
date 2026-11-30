@@ -3,26 +3,30 @@ package service
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cellargalaxy/geokeep/model"
-	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
 
 const (
-	knotsToKmh = 1.852
-	mpsToKmh   = 3.6
+	knotsToKmh              = 1.852
+	mpsToKmh                = 3.6
+	overlandIngestBatchSize = 2000
 )
+
+var ErrInvalidPayload = stderrors.New("请求报文格式非法")
 
 func IngestOwntracks(ctx context.Context, body []byte) error {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Warn("OwnTracks 上报，解析报文异常")
-		return errors.Errorf("OwnTracks 上报，解析报文异常: %+v", err)
+		return fmt.Errorf("%w: OwnTracks 报文解析失败: %v", ErrInvalidPayload, err)
 	}
 	msgType, _ := raw["_type"].(string)
 	if msgType != "" && msgType != "location" {
@@ -63,7 +67,7 @@ func IngestOverland(ctx context.Context, body []byte) error {
 	if strings.HasPrefix(trimmed, "[") {
 		if err := json.Unmarshal(body, &locations); err != nil {
 			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Warn("Overland 上报，解析数组报文异常")
-			return errors.Errorf("Overland 上报，解析数组报文异常: %+v", err)
+			return fmt.Errorf("%w: Overland 数组报文解析失败: %v", ErrInvalidPayload, err)
 		}
 	} else {
 		var wrapper struct {
@@ -71,7 +75,7 @@ func IngestOverland(ctx context.Context, body []byte) error {
 		}
 		if err := json.Unmarshal(body, &wrapper); err != nil {
 			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Warn("Overland 上报，解析对象报文异常")
-			return errors.Errorf("Overland 上报，解析对象报文异常: %+v", err)
+			return fmt.Errorf("%w: Overland 对象报文解析失败: %v", ErrInvalidPayload, err)
 		}
 		locations = wrapper.Locations
 	}
@@ -122,8 +126,17 @@ func IngestOverland(ctx context.Context, body []byte) error {
 	if len(inputs) == 0 {
 		return nil
 	}
-	_, err := IngestPoints(ctx, inputs)
-	return err
+	// 手机离线积攒超过单批上限时分批落库，避免超限报错导致 Overland 本地待发队列永久卡死
+	for start := 0; start < len(inputs); start += overlandIngestBatchSize {
+		end := start + overlandIngestBatchSize
+		if end > len(inputs) {
+			end = len(inputs)
+		}
+		if _, err := IngestPoints(ctx, inputs[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func IngestTraccar(ctx context.Context, params map[string]string, body []byte) (bool, error) {
@@ -146,8 +159,8 @@ func IngestTraccar(ctx context.Context, params map[string]string, body []byte) (
 		return true, nil
 	}
 
-	lat, okLat := strToFloat(params["lat"])
-	lon, okLon := strToFloat(params["lon"])
+	lat, okLat := firstStrFloat(params, "lat", "latitude")
+	lon, okLon := firstStrFloat(params, "lon", "lng", "longitude")
 	if !okLat || !okLon {
 		return false, nil
 	}
@@ -178,11 +191,14 @@ func IngestTraccar(ctx context.Context, params map[string]string, body []byte) (
 func parseTraccarJson(raw map[string]any) (model.PointInput, bool) {
 	loc, _ := raw["location"].(map[string]any)
 	if loc == nil {
-		lat, okLat := anyToFloat(raw["lat"])
-		lon, okLon := anyToFloat(raw["lon"])
-		ts, okTs := anyToTimestamp(raw["timestamp"])
-		if !okLat || !okLon || !okTs {
+		lat, okLat := firstAnyFloat(raw, "lat", "latitude")
+		lon, okLon := firstAnyFloat(raw, "lon", "lng", "longitude")
+		if !okLat || !okLon {
 			return model.PointInput{}, false
+		}
+		ts, okTs := anyToTimestamp(raw["timestamp"])
+		if !okTs {
+			ts = time.Now().Unix()
 		}
 		input := model.PointInput{Timestamp: ts, Latitude: lat, Longitude: lon}
 		if alt, ok := anyToFloat(raw["altitude"]); ok {
@@ -202,14 +218,20 @@ func parseTraccarJson(raw map[string]any) (model.PointInput, bool) {
 	if coords == nil {
 		coords = loc
 	}
-	lat, okLat := anyToFloat(coords["latitude"])
-	lon, okLon := anyToFloat(coords["longitude"])
+	lat, okLat := firstAnyFloat(coords, "latitude", "lat")
+	lon, okLon := firstAnyFloat(coords, "longitude", "lon", "lng")
+	if !okLat || !okLon {
+		return model.PointInput{}, false
+	}
 	ts, okTs := anyToTimestamp(loc["timestamp"])
+	if !okTs {
+		ts, okTs = anyToTimestamp(coords["timestamp"])
+	}
 	if !okTs {
 		ts, okTs = anyToTimestamp(raw["timestamp"])
 	}
-	if !okLat || !okLon || !okTs {
-		return model.PointInput{}, false
+	if !okTs {
+		ts = time.Now().Unix()
 	}
 
 	input := model.PointInput{
@@ -229,6 +251,24 @@ func parseTraccarJson(raw map[string]any) (model.PointInput, bool) {
 		input.Speed = &speedKmh
 	}
 	return input, true
+}
+
+func firstStrFloat(params map[string]string, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		if val, ok := strToFloat(params[key]); ok {
+			return val, true
+		}
+	}
+	return 0, false
+}
+
+func firstAnyFloat(raw map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		if val, ok := anyToFloat(raw[key]); ok {
+			return val, true
+		}
+	}
+	return 0, false
 }
 
 func isTraccarHeartbeatParams(params map[string]string) bool {

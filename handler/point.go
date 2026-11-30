@@ -44,6 +44,11 @@ func ExportPoints(c *gin.Context) {
 	includeAnomaly := parseBoolParam(c.Query("include_anomaly"))
 	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", model.ExportFormatGpx)))
 
+	if err := service.ValidateExportParams(ctx, startTime, endTime, format); err != nil {
+		c.JSON(http.StatusBadRequest, util.NewHttpResp(http.StatusBadRequest, err.Error(), nil))
+		return
+	}
+
 	var contentType, ext string
 	switch format {
 	case model.ExportFormatGpx:
@@ -52,9 +57,6 @@ func ExportPoints(c *gin.Context) {
 	case model.ExportFormatGeojson:
 		contentType = "application/geo+json; charset=utf-8"
 		ext = "geojson"
-	default:
-		c.JSON(http.StatusBadRequest, util.NewHttpResp(http.StatusBadRequest, "不支持的导出格式", nil))
-		return
 	}
 
 	filename := fmt.Sprintf("geokeep-%s.%s", time.Now().Format("20060102-150405"), ext)

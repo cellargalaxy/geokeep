@@ -4,9 +4,11 @@ import (
 	"context"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/cellargalaxy/geokeep/config"
 	"github.com/cellargalaxy/geokeep/service"
@@ -32,8 +34,10 @@ func Init(ctx context.Context) error {
 }
 
 func NewEngine(ctx context.Context) *gin.Engine {
-	engine := gin.Default()
-	engine.Use(util.GinLog)
+	// 使用自定义脱敏访问日志替代 gin.Default() 与 util.GinLog，防止上报接口网址参数中的 api_key 明文落盘
+	engine := gin.New()
+	engine.Use(gin.Recovery())
+	engine.Use(ginLogRedacted)
 
 	// 纯内存探活，不查数据库
 	engine.GET(util.PathPing, util.GinPing)
@@ -94,4 +98,46 @@ func NewEngine(ctx context.Context) *gin.Engine {
 func fileExists(fsys fs.FS, name string) bool {
 	info, err := fs.Stat(fsys, name)
 	return err == nil && !info.IsDir()
+}
+
+func ginLogRedacted(c *gin.Context) {
+	startTime := time.Now()
+	c.Next()
+	ctx := c.Request.Context()
+	consume := time.Since(startTime)
+	cip := c.ClientIP()
+	method := c.Request.Method
+	uri := redactRequestURI(c.Request.RequestURI)
+	status := c.Writer.Status()
+	fields := logrus.Fields{"cip": cip, "method": method, "uri": uri, "status": status, "consume": consume}
+	if status == http.StatusOK {
+		logrus.WithContext(ctx).WithFields(fields).Info()
+	} else if status >= 500 {
+		logrus.WithContext(ctx).WithFields(fields).Error()
+	} else {
+		logrus.WithContext(ctx).WithFields(fields).Warn()
+	}
+}
+
+func redactRequestURI(rawURI string) string {
+	idx := strings.IndexByte(rawURI, '?')
+	if idx < 0 {
+		return rawURI
+	}
+	parsed, err := url.ParseQuery(rawURI[idx+1:])
+	if err != nil {
+		return rawURI[:idx] + "?<redacted>"
+	}
+	changed := false
+	for key := range parsed {
+		lower := strings.ToLower(key)
+		if lower == "api_key" || lower == "token" || lower == "key" || lower == "authorization" {
+			parsed.Set(key, "***")
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURI
+	}
+	return rawURI[:idx] + "?" + parsed.Encode()
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { apiBatchInsert } from '../api'
+import { ApiError, apiBatchInsert } from '../api'
 import { t } from '../i18n'
 import type { Lang } from '../types'
 import { parseTrackFile } from '../utils/parsers'
@@ -9,6 +9,7 @@ const props = defineProps<{ lang: Lang }>()
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'imported'): void
+  (e: 'unauthorized'): void
 }>()
 
 interface FileReport {
@@ -62,6 +63,8 @@ async function startImport() {
           report.error = t(props.lang, 'importNoPoints')
           continue
         }
+        // 分批上传前按时间升序排列，保证单批时间跨度紧凑，避免后端漂移校验拉取跨时段无关历史数据
+        parsed.points.sort((a, b) => a.timestamp - b.timestamp)
         const totalBatches = Math.ceil(parsed.points.length / BATCH_SIZE)
         for (let b = 0; b < totalBatches; b++) {
           const chunk = parsed.points.slice(b * BATCH_SIZE, (b + 1) * BATCH_SIZE)
@@ -80,6 +83,10 @@ async function startImport() {
       } catch (err) {
         report.status = 'error'
         report.error = err instanceof Error ? err.message : String(err)
+        if (err instanceof ApiError && err.code === 401) {
+          emit('unauthorized')
+          return
+        }
       }
     }
     progressPct.value = 100

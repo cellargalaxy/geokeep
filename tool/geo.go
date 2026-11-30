@@ -107,12 +107,8 @@ func BuildMapSegments(segments [][]*model.Point, maxVertices int) ([][][2]float6
 	if len(segments) == 0 {
 		return [][][2]float64{}, false
 	}
-	if maxVertices <= 0 {
-		maxVertices = MaxMapPolylineVertices
-	}
 
 	raw := make([][][2]float64, 0, len(segments))
-	totalVertices := 0
 	for _, segment := range segments {
 		if len(segment) < 2 {
 			continue
@@ -122,6 +118,20 @@ func BuildMapSegments(segments [][]*model.Point, maxVertices int) ([][][2]float6
 			coords[i] = [2]float64{point.Longitude, point.Latitude}
 		}
 		raw = append(raw, coords)
+	}
+	return SimplifyMapSegments(raw, maxVertices)
+}
+
+func SimplifyMapSegments(raw [][][2]float64, maxVertices int) ([][][2]float64, bool) {
+	if len(raw) == 0 {
+		return [][][2]float64{}, false
+	}
+	if maxVertices <= 0 {
+		maxVertices = MaxMapPolylineVertices
+	}
+
+	totalVertices := 0
+	for _, coords := range raw {
 		totalVertices += len(coords)
 	}
 	if totalVertices <= maxVertices {
@@ -151,6 +161,9 @@ func DownsamplePoints(points []*model.Point, maxPoints int) ([]*model.Point, boo
 	if maxPoints <= 0 || len(points) <= maxPoints {
 		return points, false
 	}
+	if maxPoints == 1 {
+		return []*model.Point{points[0]}, true
+	}
 	result := make([]*model.Point, 0, maxPoints)
 	step := float64(len(points)-1) / float64(maxPoints-1)
 	for i := 0; i < maxPoints; i++ {
@@ -161,6 +174,62 @@ func DownsamplePoints(points []*model.Point, maxPoints int) ([]*model.Point, boo
 		result = append(result, points[index])
 	}
 	return result, true
+}
+
+// 地图展示抽稀时将正常点与异常噪点分开配额，避免稀疏异常噪点在均匀抽稀时被大量丢弃
+func DownsampleMapPoints(points []*model.Point, maxPoints int) ([]*model.Point, bool) {
+	if maxPoints <= 0 || len(points) <= maxPoints {
+		return points, false
+	}
+	normals := make([]*model.Point, 0, len(points))
+	anomalies := make([]*model.Point, 0)
+	for _, point := range points {
+		if point.Anomaly {
+			anomalies = append(anomalies, point)
+		} else {
+			normals = append(normals, point)
+		}
+	}
+	if len(anomalies) == 0 {
+		return DownsamplePoints(normals, maxPoints)
+	}
+	if len(normals) == 0 {
+		return DownsamplePoints(anomalies, maxPoints)
+	}
+	return MergeDownsampledMapPoints(normals, anomalies, maxPoints)
+}
+
+func MergeDownsampledMapPoints(normals, anomalies []*model.Point, maxPoints int) ([]*model.Point, bool) {
+	if maxPoints <= 0 {
+		maxPoints = MaxMapMarkerPoints
+	}
+	anomalyCap := maxPoints / 3
+	if anomalyCap < 1 {
+		anomalyCap = 1
+	}
+	keptAnomalies, simplifiedAnom := DownsamplePoints(anomalies, anomalyCap)
+	normalBudget := maxPoints - len(keptAnomalies)
+	if normalBudget < 1 {
+		normalBudget = 1
+	}
+	keptNormals, simplifiedNorm := DownsamplePoints(normals, normalBudget)
+
+	merged := make([]*model.Point, 0, len(keptNormals)+len(keptAnomalies))
+	i, j := 0, 0
+	for i < len(keptNormals) && j < len(keptAnomalies) {
+		n := keptNormals[i]
+		a := keptAnomalies[j]
+		if n.Timestamp < a.Timestamp || (n.Timestamp == a.Timestamp && n.Id <= a.Id) {
+			merged = append(merged, n)
+			i++
+		} else {
+			merged = append(merged, a)
+			j++
+		}
+	}
+	merged = append(merged, keptNormals[i:]...)
+	merged = append(merged, keptAnomalies[j:]...)
+	return merged, simplifiedNorm || simplifiedAnom
 }
 
 // 迭代式 Ramer-Douglas-Peucker 简化，避免超长轨迹递归爆栈

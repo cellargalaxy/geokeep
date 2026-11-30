@@ -18,6 +18,7 @@ const props = defineProps<{
   segments: [number, number][][]
   stats: PointStats
   initialViewport?: LocalPrefs['viewport']
+  fitTrigger: number
   loading: boolean
 }>()
 
@@ -29,6 +30,9 @@ const mapContainer = ref<HTMLDivElement | null>(null)
 let map: maplibregl.Map | null = null
 let styleLoaded = false
 let pendingCameraTransition: 'to3d' | 'to2d' | null = null
+let didInitialFit = false
+let pendingFitAfterLoad = false
+let lastHandledFitTrigger = 0
 
 // 3D 视角状态（与地图手势双向同步）
 const cameraPitch = ref(props.mapType === 'satellite3d' ? Math.max(props.initialViewport?.pitch ?? 58, 0) : 0)
@@ -426,6 +430,10 @@ function formatDuration(sec: number): string {
 
 onMounted(() => {
   if (!mapContainer.value) return
+  if (props.fitTrigger !== lastHandledFitTrigger) {
+    lastHandledFitTrigger = props.fitTrigger
+    pendingFitAfterLoad = true
+  }
   registerTileCacheProtocol(maplibregl)
   const vp = props.initialViewport
   const initPitch = props.mapType === 'satellite3d' ? Math.max(vp?.pitch ?? 58, 45) : 0
@@ -449,7 +457,6 @@ onMounted(() => {
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right')
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-left')
 
-  let didInitialFit = false
   map.on('style.load', () => {
     if (!map) return
     styleLoaded = true
@@ -474,6 +481,10 @@ onMounted(() => {
       cameraPitch.value = 0
       cameraBearing.value = 0
       map.easeTo({ pitch: 0, bearing: 0, duration: 400 })
+    } else if (pendingFitAfterLoad && props.points.length > 0) {
+      pendingFitAfterLoad = false
+      didInitialFit = true
+      fitToData()
     } else if (!didInitialFit && !vp && props.points.length > 0) {
       didInitialFit = true
       fitToData()
@@ -551,8 +562,18 @@ watch(
   },
 )
 
+// 仅切换静态位置点图层显隐时不中断当前回放进度
 watch(
-  [() => props.points, () => props.segments, () => props.showPoints, () => props.showAnomalies],
+  () => props.showPoints,
+  () => {
+    if (map && styleLoaded) {
+      ensureOverlayLayers()
+    }
+  },
+)
+
+watch(
+  [() => props.points, () => props.segments, () => props.showAnomalies],
   () => {
     stopPlayback()
     playbackProgress.value = 0
@@ -563,9 +584,23 @@ watch(
 )
 
 watch(
+  () => props.fitTrigger,
+  (next) => {
+    lastHandledFitTrigger = next
+    pendingFitAfterLoad = true
+  },
+)
+
+watch(
   () => props.points,
   (next) => {
-    if (next.length > 0 && map && styleLoaded) {
+    if (next.length === 0 || !map || !styleLoaded) return
+    if (pendingFitAfterLoad) {
+      pendingFitAfterLoad = false
+      didInitialFit = true
+      fitToData()
+    } else if (!didInitialFit && !props.initialViewport) {
+      didInitialFit = true
       fitToData()
     }
   },

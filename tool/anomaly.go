@@ -52,21 +52,23 @@ func DetectWindowAnomalies(stream []*model.Point) []int64 {
 
 	displaced := make(map[int64]bool)
 	var flagged []int64
+	active := stream
 
-	// 先检短窗口再检长窗口：单个或短串漂移被标记后，不再被更长窗口裹挟误伤相邻正常点
+	// 先检短窗口再检长窗口：每轮剔除已标记漂移点，既防止被更长窗口裹挟误伤正常点，也避免残留漂移点挡住相邻异常段
 	for runLen := 1; runLen <= anomalyMaxRunPoints; runLen++ {
 		windowSize := runLen + 2
-		if len(stream) < windowSize {
+		if len(active) < windowSize {
 			break
 		}
-		for start := 0; start <= len(stream)-windowSize; start++ {
-			prev := stream[start]
-			next := stream[start+windowSize-1]
+		roundFlagged := false
+		for start := 0; start <= len(active)-windowSize; start++ {
+			prev := active[start]
+			next := active[start+windowSize-1]
 			if displaced[prev.Id] || displaced[next.Id] {
 				continue
 			}
 
-			run := stream[start+1 : start+windowSize-1]
+			run := active[start+1 : start+windowSize-1]
 			hasDisplaced := false
 			for _, point := range run {
 				if displaced[point.Id] {
@@ -85,6 +87,16 @@ func DetectWindowAnomalies(stream []*model.Point) []int64 {
 				displaced[point.Id] = true
 				flagged = append(flagged, point.Id)
 			}
+			roundFlagged = true
+		}
+		if roundFlagged {
+			filtered := make([]*model.Point, 0, len(active))
+			for _, point := range active {
+				if !displaced[point.Id] {
+					filtered = append(filtered, point)
+				}
+			}
+			active = filtered
 		}
 	}
 	return flagged
@@ -96,12 +108,17 @@ func isDisplacedRun(prev *model.Point, run []*model.Point, next *model.Point, cr
 
 	entryDist := HaversineMeters(prev.Latitude, prev.Longitude, first.Latitude, first.Longitude)
 	exitDist := HaversineMeters(last.Latitude, last.Longitude, next.Latitude, next.Longitude)
+	directDist := HaversineMeters(prev.Latitude, prev.Longitude, next.Latitude, next.Longitude)
+	extraDist := entryDist + exitDist - directDist
 	entryDt := first.Timestamp - prev.Timestamp
 	exitDt := next.Timestamp - last.Timestamp
 
-	// 同秒瞬移：与前后锚点任一侧同秒但位移超过一千米
-	if (entryDt == 0 && entryDist > anomalyTeleportMeters) || (exitDt == 0 && exitDist > anomalyTeleportMeters) {
-		return true
+	// 同秒瞬移：必须确认偏离发生在中间子段而非相邻锚点，避免单侧触发误杀同秒正常点并放过真正漂移点
+	if extraDist > anomalyTeleportMeters {
+		if (entryDt == 0 && entryDist > anomalyTeleportMeters && exitDist > directDist) ||
+			(exitDt == 0 && exitDist > anomalyTeleportMeters && entryDist > directDist) {
+			return true
+		}
 	}
 
 	// 双边不可能超速：进入与离开两段速度均超过民航客机巡航速度上限
@@ -115,9 +132,7 @@ func isDisplacedRun(prev *model.Point, run []*model.Point, next *model.Point, cr
 
 	// 折返绕路超速：直线航班额外绕路趋近于零，基站跳变往返会产生近两倍跳距绕路
 	totalDt := next.Timestamp - prev.Timestamp
-	directDist := HaversineMeters(prev.Latitude, prev.Longitude, next.Latitude, next.Longitude)
 	if totalDt > 0 {
-		extraDist := entryDist + exitDist - directDist
 		if extraDist > 0 && extraDist/float64(totalDt) > detourLimitMps {
 			return true
 		}

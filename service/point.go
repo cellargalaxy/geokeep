@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/cellargalaxy/geokeep/model"
@@ -13,7 +14,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const exportFlushBatchSize = 200
+const (
+	exportFlushBatchSize     = 200
+	anomalyClusterGapSeconds = 3600
+)
 
 func IngestPoints(ctx context.Context, inputs []model.PointInput) (model.PointBatchInsertResp, error) {
 	var resp model.PointBatchInsertResp
@@ -25,10 +29,8 @@ func IngestPoints(ctx context.Context, inputs []model.PointInput) (model.PointBa
 		return resp, errors.Errorf("单批最多写入 %d 个位置点", repo.MaxBatchInsertSize)
 	}
 
-	points := make([]*model.Point, 0, len(inputs))
-	var minNormalTs, maxNormalTs int64
-	hasNormal := false
-	var intrinsicAnomalies int64
+	normalPoints := make([]*model.Point, 0, len(inputs))
+	intrinsicPoints := make([]*model.Point, 0)
 
 	for _, input := range inputs {
 		if input.Timestamp <= 0 {
@@ -48,48 +50,54 @@ func IngestPoints(ctx context.Context, inputs []model.PointInput) (model.PointBa
 		}
 		if tool.IsIntrinsicAnomaly(point) {
 			point.Anomaly = true
-			intrinsicAnomalies++
+			intrinsicPoints = append(intrinsicPoints, point)
 		} else {
-			if !hasNormal {
-				minNormalTs = point.Timestamp
-				maxNormalTs = point.Timestamp
-				hasNormal = true
-			} else {
-				if point.Timestamp < minNormalTs {
-					minNormalTs = point.Timestamp
-				}
-				if point.Timestamp > maxNormalTs {
-					maxNormalTs = point.Timestamp
-				}
-			}
+			normalPoints = append(normalPoints, point)
 		}
-		points = append(points, point)
 	}
 
-	if len(points) == 0 {
+	totalValid := len(normalPoints) + len(intrinsicPoints)
+	if totalValid == 0 {
 		return resp, nil
 	}
 
-	inserted, err := repo.InsertPointsIgnoreDup(ctx, points)
-	if err != nil {
-		return resp, err
-	}
-	resp.Inserted = inserted
-	resp.Skipped = int64(len(points)) - inserted
-	resp.Anomalies = intrinsicAnomalies
-
-	if inserted > 0 && hasNormal {
-		window, err := repo.SelectNeighborNormalPoints(ctx, minNormalTs, maxNormalTs, tool.AnomalyContextPoints)
+	var insertedNormal int64
+	if len(normalPoints) > 0 {
+		var err error
+		insertedNormal, err = repo.InsertPointsIgnoreDup(ctx, normalPoints)
 		if err != nil {
 			return resp, err
 		}
-		anomalyIds := tool.DetectWindowAnomalies(window)
-		if len(anomalyIds) > 0 {
-			marked, err := repo.MarkPointsAnomaly(ctx, anomalyIds)
+	}
+	var insertedIntrinsic int64
+	if len(intrinsicPoints) > 0 {
+		var err error
+		insertedIntrinsic, err = repo.InsertPointsIgnoreDup(ctx, intrinsicPoints)
+		if err != nil {
+			return resp, err
+		}
+	}
+
+	resp.Inserted = insertedNormal + insertedIntrinsic
+	resp.Skipped = int64(totalValid) - resp.Inserted
+	// 仅统计实际新增写入的固有异常点，避免重复导入已有固有异常点时返回虚高异常数
+	resp.Anomalies = insertedIntrinsic
+
+	if insertedNormal > 0 {
+		clusters := clusterNormalTimestamps(normalPoints, anomalyClusterGapSeconds)
+		for _, cluster := range clusters {
+			window, err := repo.SelectNeighborNormalPoints(ctx, cluster[0], cluster[1], tool.AnomalyContextPoints)
 			if err != nil {
 				return resp, err
 			}
-			resp.Anomalies += marked
+			anomalyIds := tool.DetectWindowAnomalies(window)
+			if len(anomalyIds) > 0 {
+				marked, err := repo.MarkPointsAnomaly(ctx, anomalyIds)
+				if err != nil {
+					return resp, err
+				}
+				resp.Anomalies += marked
+			}
 		}
 	}
 
@@ -99,6 +107,31 @@ func IngestPoints(ctx context.Context, inputs []model.PointInput) (model.PointBa
 		"anomalies": resp.Anomalies,
 	}).Info("写入位置点，完成")
 	return resp, nil
+}
+
+// 按时间间隔将本批正常点拆分为若干局部时间簇，避免跨年或乱序批次拉取区间内全部无关历史记录
+func clusterNormalTimestamps(points []*model.Point, gapSeconds int64) [][2]int64 {
+	if len(points) == 0 {
+		return nil
+	}
+	tsList := make([]int64, len(points))
+	for i, point := range points {
+		tsList[i] = point.Timestamp
+	}
+	sort.Slice(tsList, func(i, j int) bool { return tsList[i] < tsList[j] })
+
+	clusters := make([][2]int64, 0, 4)
+	startTs := tsList[0]
+	prevTs := tsList[0]
+	for i := 1; i < len(tsList); i++ {
+		if tsList[i]-prevTs > gapSeconds {
+			clusters = append(clusters, [2]int64{startTs, prevTs})
+			startTs = tsList[i]
+		}
+		prevTs = tsList[i]
+	}
+	clusters = append(clusters, [2]int64{startTs, prevTs})
+	return clusters
 }
 
 func SelectPoints(ctx context.Context, inquiry model.PointInquiry) (any, error) {
@@ -118,24 +151,153 @@ func SelectPoints(ctx context.Context, inquiry model.PointInquiry) (any, error) 
 	return model.PointSelectResp{List: list, Total: total}, nil
 }
 
+type streamingPointSampler struct {
+	items      []*model.Point
+	maxKeep    int
+	stride     int
+	seen       int
+	simplified bool
+	last       *model.Point
+}
+
+func newStreamingPointSampler(maxKeep int) *streamingPointSampler {
+	return &streamingPointSampler{
+		items:   make([]*model.Point, 0, 256),
+		maxKeep: maxKeep,
+		stride:  1,
+	}
+}
+
+func (this *streamingPointSampler) add(point *model.Point) {
+	copied := *point
+	this.last = &copied
+	if this.seen%this.stride == 0 {
+		this.items = append(this.items, &copied)
+		if len(this.items) > this.maxKeep*2 {
+			compacted := make([]*model.Point, 0, this.maxKeep+1)
+			for i := 0; i < len(this.items); i += 2 {
+				compacted = append(compacted, this.items[i])
+			}
+			this.items = compacted
+			this.stride *= 2
+			this.simplified = true
+		}
+	}
+	this.seen++
+}
+
+func (this *streamingPointSampler) finish() ([]*model.Point, bool) {
+	if this.last != nil && len(this.items) > 0 && this.items[len(this.items)-1].Id != this.last.Id {
+		this.items = append(this.items, this.last)
+	}
+	return this.items, this.simplified
+}
+
 func QueryMap(ctx context.Context, req model.PointMapReq) (any, error) {
-	allPoints, err := repo.SelectPointsRange(ctx, req.StartTime, req.EndTime, req.IncludeAnomaly)
+	var stats model.PointStats
+	var firstNormalTs, lastNormalTs int64
+	var firstAnyTs, lastAnyTs int64
+	hasNormal := false
+	hasAny := false
+
+	var lastNormal *model.Point
+	var currentSeg [][2]float64
+	rawSegments := make([][][2]float64, 0, 32)
+	rawVertexCount := 0
+	simplifiedSegIncremental := false
+
+	normalSampler := newStreamingPointSampler(tool.MaxMapMarkerPoints)
+	anomalySampler := newStreamingPointSampler(tool.MaxMapMarkerPoints / 3)
+
+	flushSegment := func() {
+		if len(currentSeg) >= 2 {
+			rawSegments = append(rawSegments, currentSeg)
+			rawVertexCount += len(currentSeg)
+			if rawVertexCount > tool.MaxMapPolylineVertices*8 {
+				simplified, did := tool.SimplifyMapSegments(rawSegments, tool.MaxMapPolylineVertices*2)
+				rawSegments = simplified
+				rawVertexCount = 0
+				for _, seg := range rawSegments {
+					rawVertexCount += len(seg)
+				}
+				if did {
+					simplifiedSegIncremental = true
+				}
+			}
+		}
+		currentSeg = nil
+	}
+
+	err := repo.StreamLightPoints(ctx, req.StartTime, req.EndTime, req.IncludeAnomaly, func(point *model.Point) error {
+		stats.PointCount++
+		if !hasAny {
+			firstAnyTs = point.Timestamp
+			lastAnyTs = point.Timestamp
+			hasAny = true
+		} else {
+			if point.Timestamp < firstAnyTs {
+				firstAnyTs = point.Timestamp
+			}
+			if point.Timestamp > lastAnyTs {
+				lastAnyTs = point.Timestamp
+			}
+		}
+
+		if point.Anomaly {
+			stats.AnomalyCount++
+			anomalySampler.add(point)
+			return nil
+		}
+
+		stats.NormalCount++
+		if !hasNormal {
+			firstNormalTs = point.Timestamp
+			lastNormalTs = point.Timestamp
+			hasNormal = true
+		} else {
+			if point.Timestamp < firstNormalTs {
+				firstNormalTs = point.Timestamp
+			}
+			if point.Timestamp > lastNormalTs {
+				lastNormalTs = point.Timestamp
+			}
+		}
+		normalSampler.add(point)
+
+		coord := [2]float64{point.Longitude, point.Latitude}
+		if lastNormal == nil {
+			currentSeg = [][2]float64{coord}
+		} else {
+			dt := point.Timestamp - lastNormal.Timestamp
+			dist := tool.HaversineMeters(lastNormal.Latitude, lastNormal.Longitude, point.Latitude, point.Longitude)
+			if dt > tool.DefaultTrackGapSeconds || dist > tool.DefaultTrackGapMeters {
+				flushSegment()
+				currentSeg = [][2]float64{coord}
+			} else {
+				stats.DistanceMeters += dist
+				currentSeg = append(currentSeg, coord)
+			}
+		}
+		copied := *point
+		lastNormal = &copied
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	flushSegment()
 
-	normalPoints := make([]*model.Point, 0, len(allPoints))
-	for _, point := range allPoints {
-		if !point.Anomaly {
-			normalPoints = append(normalPoints, point)
-		}
+	if hasNormal {
+		stats.DurationSeconds = lastNormalTs - firstNormalTs
+	} else if stats.PointCount > 1 {
+		stats.DurationSeconds = lastAnyTs - firstAnyTs
 	}
 
-	normalSegments := tool.SegmentPoints(normalPoints, tool.DefaultTrackGapSeconds, tool.DefaultTrackGapMeters)
-	stats := tool.CalcPointStats(allPoints, normalSegments)
-	segments, simplifiedSeg := tool.BuildMapSegments(normalSegments, tool.MaxMapPolylineVertices)
-	displayPoints, simplifiedPts := tool.DownsamplePoints(allPoints, tool.MaxMapMarkerPoints)
-	stats.Simplified = simplifiedSeg || simplifiedPts
+	segments, simplifiedSeg := tool.SimplifyMapSegments(rawSegments, tool.MaxMapPolylineVertices)
+	sampledNormals, normCompacted := normalSampler.finish()
+	sampledAnomalies, anomCompacted := anomalySampler.finish()
+	displayPoints, simplifiedPts := tool.MergeDownsampledMapPoints(sampledNormals, sampledAnomalies, tool.MaxMapMarkerPoints)
+	stats.Simplified = simplifiedSegIncremental || simplifiedSeg || normCompacted || anomCompacted || simplifiedPts
 
 	return model.PointMapResp{
 		Points:   displayPoints,
@@ -167,6 +329,14 @@ func DeletePoints(ctx context.Context, req model.PointDeleteReq) (any, error) {
 	}
 	logrus.WithContext(ctx).WithFields(logrus.Fields{"deleted": deleted}).Info("删除位置点，完成")
 	return model.PointDeleteResp{Deleted: deleted}, nil
+}
+
+func ValidateExportParams(ctx context.Context, startTime, endTime int64, format string) error {
+	if format != model.ExportFormatGpx && format != model.ExportFormatGeojson {
+		logrus.WithContext(ctx).WithFields(logrus.Fields{"format": format}).Warn("导出位置点，格式不支持")
+		return errors.Errorf("不支持的导出格式: %s", format)
+	}
+	return repo.CheckUnixRange(ctx, startTime, endTime)
 }
 
 func StreamExportPoints(ctx context.Context, startTime, endTime int64, includeAnomaly bool, format string, writer io.Writer, flush func()) error {

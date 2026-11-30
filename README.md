@@ -19,7 +19,7 @@ go build -o geokeep .
 
 ## 第三方定位应用上报接口
 
-使用配置文件中读写用户的 `api_key` 鉴权（支持请求参数 `api_key` / `token`、`Authorization: Bearer`、`X-API-Key` 或 OwnTracks 基础认证密码位）：
+使用配置文件中读写用户的 `api_key` 鉴权（优先推荐 `Authorization: Bearer`、`X-API-Key` 请求头或 OwnTracks 基础认证密码位，也兼容请求参数 `api_key` / `token`）：
 
 - OwnTracks：`POST /api/v1/owntracks/points`
 - Overland：`POST /api/v1/overland/batches`

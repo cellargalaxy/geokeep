@@ -7,6 +7,7 @@ const DB_NAME = 'geokeep_tile_cache_v1'
 const STORE_NAME = 'tiles'
 const DB_VERSION = 1
 const TILE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const TOUCH_UPDATE_INTERVAL_MS = 60 * 60 * 1000
 const MAX_CACHED_TILES = 4000
 const PRUNE_BATCH_SIZE = 500
 const PRUNE_CHECK_INTERVAL = 200
@@ -66,15 +67,37 @@ async function readCachedBuffer(key: string): Promise<ArrayBuffer | null> {
           resolve(null)
           return
         }
-        if (Date.now() - rec.savedAt > TILE_TTL_MS) {
+        const now = Date.now()
+        if (now - rec.savedAt > TILE_TTL_MS) {
           resolve(null)
           return
+        }
+        if (now - rec.touchedAt > TOUCH_UPDATE_INTERVAL_MS) {
+          void touchCachedRecord(db, rec, now)
         }
         resolve(rec.data)
       }
       req.onerror = () => resolve(null)
     } catch {
       resolve(null)
+    }
+  })
+}
+
+async function touchCachedRecord(db: IDBDatabase, rec: CachedTileRecord, now: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      tx.objectStore(STORE_NAME).put({
+        key: rec.key,
+        data: rec.data,
+        savedAt: rec.savedAt,
+        touchedAt: now,
+      } satisfies CachedTileRecord)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
     }
   })
 }
@@ -107,6 +130,24 @@ async function writeCachedBuffer(key: string, data: ArrayBuffer): Promise<void> 
 
 async function pruneOldTiles(db: IDBDatabase): Promise<void> {
   try {
+    const now = Date.now()
+    // 优先清除超过有效期的过期瓦片，再按最近访问时间淘汰最久未用条目
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite')
+      const cursorReq = tx.objectStore(STORE_NAME).openCursor()
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result
+        if (!cursor) return
+        const rec = cursor.value as CachedTileRecord
+        if (now - rec.savedAt > TILE_TTL_MS) {
+          cursor.delete()
+        }
+        cursor.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    })
+
     const count = await new Promise<number>((resolve) => {
       const tx = db.transaction(STORE_NAME, 'readonly')
       const req = tx.objectStore(STORE_NAME).count()

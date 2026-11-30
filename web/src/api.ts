@@ -25,13 +25,18 @@ export class ApiError extends Error {
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     credentials: 'same-origin',
+    ...options,
     headers: {
       'Content-Type': 'application/json',
       ...(options?.headers ?? {}),
     },
-    ...options,
   })
-  const envelope = (await resp.json()) as ApiEnvelope<T>
+  let envelope: ApiEnvelope<T>
+  try {
+    envelope = (await resp.json()) as ApiEnvelope<T>
+  } catch {
+    throw new ApiError(resp.status || 500, `Request failed (${resp.status} ${resp.statusText})`.trim())
+  }
   if (envelope.code !== 200) {
     throw new ApiError(envelope.code, envelope.msg || `Request failed (${envelope.code})`)
   }

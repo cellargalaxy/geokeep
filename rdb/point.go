@@ -10,7 +10,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const insertChunkSize = 500
+const (
+	insertChunkSize = 500
+	streamBatchSize = 1000
+)
 
 var pointSortMap = map[string]string{
 	model.SortTimestampAsc:  "timestamp asc, id asc",
@@ -172,7 +175,7 @@ func markPointsAnomaly(ctx context.Context, db *gorm.DB, ids []int64) (int64, er
 			if end > len(ids) {
 				end = len(ids)
 			}
-			result := tx.Model(&model.Point{}).Where("id IN (?)", ids[start:end]).Update("anomaly", true)
+			result := tx.Model(&model.Point{}).Where("id IN (?) AND anomaly = ?", ids[start:end], false).Update("anomaly", true)
 			if result.Error != nil {
 				logrus.WithContext(ctx).WithFields(logrus.Fields{"err": result.Error}).Error("标记异常点，异常")
 				return errors.Errorf("标记异常点，异常: %+v", result.Error)
@@ -250,43 +253,57 @@ func StreamPoints(ctx context.Context, startTime, endTime int64, includeAnomaly 
 	if err != nil {
 		return err
 	}
-	return streamPoints(ctx, db, startTime, endTime, includeAnomaly, handle)
+	return streamPoints(ctx, db, startTime, endTime, includeAnomaly, false, handle)
 }
-func streamPoints(ctx context.Context, db *gorm.DB, startTime, endTime int64, includeAnomaly bool, handle func(point *model.Point) error) error {
-	tx := applyPointTimeFilter(db.WithContext(ctx).Model(&model.Point{}), startTime, endTime, includeAnomaly)
-	rows, err := tx.Select("id, timestamp, latitude, longitude, speed, altitude, accuracy, anomaly").
-		Order("timestamp asc, id asc").
-		Rows()
-	if err != nil {
-		logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Error("流式查询位置点，异常")
-		return errors.Errorf("流式查询位置点，异常: %+v", err)
-	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var point model.Point
-		if err := rows.Scan(
-			&point.Id,
-			&point.Timestamp,
-			&point.Latitude,
-			&point.Longitude,
-			&point.Speed,
-			&point.Altitude,
-			&point.Accuracy,
-			&point.Anomaly,
-		); err != nil {
-			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Error("流式读取位置点，扫描异常")
-			return errors.Errorf("流式读取位置点，扫描异常: %+v", err)
+func StreamLightPoints(ctx context.Context, startTime, endTime int64, includeAnomaly bool, handle func(point *model.Point) error) error {
+	db, err := GetDb(ctx)
+	if err != nil {
+		return err
+	}
+	return streamPoints(ctx, db, startTime, endTime, includeAnomaly, true, handle)
+}
+
+func streamPoints(ctx context.Context, db *gorm.DB, startTime, endTime int64, includeAnomaly, light bool, handle func(point *model.Point) error) error {
+	columns := "id, timestamp, latitude, longitude, speed, altitude, accuracy, anomaly"
+	if light {
+		columns = "id, timestamp, latitude, longitude, anomaly"
+	}
+
+	// 按 (timestamp, id) 分批游标拉取并在每批结束后立即归还连接，避免慢速下载长时间占满连接池或阻碍预写日志回收
+	var lastTs int64
+	var lastId int64
+	hasCursor := false
+
+	for {
+		tx := applyPointTimeFilter(db.WithContext(ctx).Model(&model.Point{}), startTime, endTime, includeAnomaly)
+		if hasCursor {
+			tx = tx.Where("(timestamp > ? OR (timestamp = ? AND id > ?))", lastTs, lastTs, lastId)
 		}
-		if err := handle(&point); err != nil {
-			return err
+		var batch []model.Point
+		if err := tx.Select(columns).
+			Order("timestamp asc, id asc").
+			Limit(streamBatchSize).
+			Find(&batch).Error; err != nil {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Error("流式查询位置点，异常")
+			return errors.Errorf("流式查询位置点，异常: %+v", err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for i := range batch {
+			if err := handle(&batch[i]); err != nil {
+				return err
+			}
+		}
+		last := batch[len(batch)-1]
+		lastTs = last.Timestamp
+		lastId = last.Id
+		hasCursor = true
+		if len(batch) < streamBatchSize {
+			return nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Error("流式遍历位置点，异常")
-		return errors.Errorf("流式遍历位置点，异常: %+v", err)
-	}
-	return nil
 }
 
 func applyPointTimeFilter(tx *gorm.DB, startTime, endTime int64, includeAnomaly bool) *gorm.DB {

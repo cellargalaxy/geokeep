@@ -16,13 +16,13 @@ const (
 
 type Point struct {
 	Id        int64    `gorm:"primaryKey;autoIncrement" json:"id"`
-	Timestamp int64    `gorm:"not null;index:idx_point_timestamp;index:idx_point_ts_anomaly,priority:1;uniqueIndex:idx_point_unique,priority:1" json:"timestamp"`
+	Timestamp int64    `gorm:"not null;index:idx_point_anomaly_ts,priority:2;uniqueIndex:idx_point_unique,priority:1" json:"timestamp"`
 	Latitude  float64  `gorm:"not null;uniqueIndex:idx_point_unique,priority:2" json:"latitude"`
 	Longitude float64  `gorm:"not null;uniqueIndex:idx_point_unique,priority:3" json:"longitude"`
 	Speed     *float64 `json:"speed,omitempty"`
 	Altitude  *float64 `json:"altitude,omitempty"`
 	Accuracy  *float64 `json:"accuracy,omitempty"`
-	Anomaly   bool     `gorm:"not null;default:false;index:idx_point_ts_anomaly,priority:2" json:"anomaly"`
+	Anomaly   bool     `gorm:"not null;default:false;index:idx_point_anomaly_ts,priority:1" json:"anomaly"`
 }
 
 func (this Point) TableName() string {

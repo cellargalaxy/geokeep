@@ -10,7 +10,7 @@ function toHex(bytes: Uint8Array): string {
 
 function getRandomBytes(length: number): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(new ArrayBuffer(length))
-  window.crypto.getRandomValues(bytes)
+  globalThis.crypto.getRandomValues(bytes)
   return bytes
 }
 
@@ -19,9 +19,9 @@ export async function hashPasswordOffline(password: string): Promise<string> {
   const encoder = new TextEncoder()
   const passBytes = encoder.encode(password)
 
-  if (window.crypto?.subtle) {
-    const keyMaterial = await window.crypto.subtle.importKey('raw', passBytes, 'PBKDF2', false, ['deriveBits'])
-    const bits = await window.crypto.subtle.deriveBits(
+  if (globalThis.crypto?.subtle) {
+    const keyMaterial = await globalThis.crypto.subtle.importKey('raw', passBytes, 'PBKDF2', false, ['deriveBits'])
+    const bits = await globalThis.crypto.subtle.deriveBits(
       { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: ITERATIONS },
       keyMaterial,
       KEY_BYTES * 8,
@@ -116,7 +116,7 @@ function hmacSha256(key: Uint8Array, msg: Uint8Array): Uint8Array {
   return sha256(oPad)
 }
 
-function pbkdf2Sha256Fallback(password: Uint8Array, salt: Uint8Array, iterations: number, keyLen: number): Uint8Array {
+export function pbkdf2Sha256Fallback(password: Uint8Array, salt: Uint8Array, iterations: number, keyLen: number): Uint8Array {
   const blocks = Math.ceil(keyLen / 32)
   const out = new Uint8Array(blocks * 32)
   const saltBlock = new Uint8Array(salt.length + 4)

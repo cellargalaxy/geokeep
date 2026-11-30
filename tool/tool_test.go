@@ -28,6 +28,12 @@ func TestPasswordHashRoundTrip(t *testing.T) {
 	if IsValidPasswordHash("plain-text") {
 		t.Fatalf("plain-text must be rejected as password hash")
 	}
+
+	// 前后端 PBKDF2-HMAC-SHA256 跨端互认向量（与 web/test/utils.test.mjs 共用）
+	const crossVector = "pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$1191a22519ee15a6e93c155f1b7eb6128e7229593db74713600fa990089b0164"
+	if !VerifyPassword("GeoKeep#2026", crossVector) {
+		t.Fatalf("cross-platform PBKDF2 vector verification failed")
+	}
 }
 
 func TestJwtSignParseRoundTrip(t *testing.T) {
@@ -101,7 +107,7 @@ func TestAnomalyDetectionRules(t *testing.T) {
 		t.Fatalf("expected 3 burst spike ids flagged, got=%v", burstFlagged)
 	}
 
-	// 同秒瞬移 > 1000m
+	// 同秒瞬移 > 1000m（无前序点）
 	sameSec := []*model.Point{
 		{Id: 20, Timestamp: baseTs, Latitude: 31.2300, Longitude: 121.4700},
 		{Id: 21, Timestamp: baseTs, Latitude: 31.2500, Longitude: 121.4700}, // ~2.2km same second
@@ -112,15 +118,84 @@ func TestAnomalyDetectionRules(t *testing.T) {
 		t.Fatalf("expected same-second teleport id 21 flagged, got=%v", sameSecFlagged)
 	}
 
+	// 同秒瞬移（带前序正常点）：必须只标记真正漂移点 25，严禁误杀前序正常点 24
+	sameSecWithPrev := []*model.Point{
+		{Id: 23, Timestamp: baseTs - 60, Latitude: 31.2300, Longitude: 121.4700},
+		{Id: 24, Timestamp: baseTs, Latitude: 31.2301, Longitude: 121.4701},
+		{Id: 25, Timestamp: baseTs, Latitude: 31.2800, Longitude: 121.4701}, // ~5.5km spike at same second
+		{Id: 26, Timestamp: baseTs + 60, Latitude: 31.2302, Longitude: 121.4702},
+	}
+	sameSecPrevFlagged := DetectWindowAnomalies(sameSecWithPrev)
+	if len(sameSecPrevFlagged) != 1 || sameSecPrevFlagged[0] != 25 {
+		t.Fatalf("expected only spike id 25 flagged (not normal id 24), got=%v", sameSecPrevFlagged)
+	}
+
+	// 同秒瞬移（漂移点 ID 排在同秒正常点之前）：同样只标记漂移点 28
+	sameSecSpikeFirst := []*model.Point{
+		{Id: 27, Timestamp: baseTs - 60, Latitude: 31.2300, Longitude: 121.4700},
+		{Id: 28, Timestamp: baseTs, Latitude: 31.2800, Longitude: 121.4701}, // spike first
+		{Id: 29, Timestamp: baseTs, Latitude: 31.2301, Longitude: 121.4701}, // normal
+		{Id: 30, Timestamp: baseTs + 60, Latitude: 31.2302, Longitude: 121.4702},
+	}
+	sameSecFirstFlagged := DetectWindowAnomalies(sameSecSpikeFirst)
+	if len(sameSecFirstFlagged) != 1 || sameSecFirstFlagged[0] != 28 {
+		t.Fatalf("expected only spike id 28 flagged, got=%v", sameSecFirstFlagged)
+	}
+
+	// 正常高速行车（约 100 km/h）夹杂同秒前后漂移：不误杀行车正常点 41，只标记漂移点 42
+	movingCarSameSec := []*model.Point{
+		{Id: 40, Timestamp: baseTs - 60, Latitude: 31.0000, Longitude: 121.0000},
+		{Id: 41, Timestamp: baseTs, Latitude: 31.0150, Longitude: 121.0000},      // +1.67km in 60s (~100km/h)
+		{Id: 42, Timestamp: baseTs, Latitude: 31.0600, Longitude: 121.0000},      // +5km forward same-second spike
+		{Id: 43, Timestamp: baseTs + 60, Latitude: 31.0300, Longitude: 121.0000}, // +1.67km in 60s
+	}
+	movingFlagged := DetectWindowAnomalies(movingCarSameSec)
+	if len(movingFlagged) != 1 || movingFlagged[0] != 42 {
+		t.Fatalf("expected only moving car spike id 42 flagged, got=%v", movingFlagged)
+	}
+
 	// 停留矛盾远跳：前后相距 < 25km，中间跳出 > 50km 且停留 <= 30 分钟
 	stayJump := []*model.Point{
-		{Id: 30, Timestamp: baseTs, Latitude: 31.2300, Longitude: 121.4700},
-		{Id: 31, Timestamp: baseTs + 7200, Latitude: 32.0000, Longitude: 121.4700}, // ~85km away, dwell 0s
-		{Id: 32, Timestamp: baseTs + 14400, Latitude: 31.2310, Longitude: 121.4710},
+		{Id: 50, Timestamp: baseTs, Latitude: 31.2300, Longitude: 121.4700},
+		{Id: 51, Timestamp: baseTs + 7200, Latitude: 32.0000, Longitude: 121.4700}, // ~85km away, dwell 0s
+		{Id: 52, Timestamp: baseTs + 14400, Latitude: 31.2310, Longitude: 121.4710},
 	}
 	stayFlagged := DetectWindowAnomalies(stayJump)
-	if len(stayFlagged) != 1 || stayFlagged[0] != 31 {
-		t.Fatalf("expected stay contradiction id 31 flagged, got=%v", stayFlagged)
+	if len(stayFlagged) != 1 || stayFlagged[0] != 51 {
+		t.Fatalf("expected stay contradiction id 51 flagged, got=%v", stayFlagged)
+	}
+}
+
+func TestDownsampleMapPointsPreservesAnomalies(t *testing.T) {
+	points := make([]*model.Point, 0, 500)
+	anomalyIds := map[int64]bool{17: true, 123: true, 355: true, 489: true}
+	for i := 1; i <= 500; i++ {
+		points = append(points, &model.Point{
+			Id:        int64(i),
+			Timestamp: 1700000000 + int64(i*10),
+			Latitude:  31.23 + float64(i)*0.0001,
+			Longitude: 121.47,
+			Anomaly:   anomalyIds[int64(i)],
+		})
+	}
+	sampled, simplified := DownsampleMapPoints(points, 60)
+	if !simplified {
+		t.Fatalf("expected simplified=true")
+	}
+	if len(sampled) != 60 {
+		t.Fatalf("expected 60 sampled points, got=%d", len(sampled))
+	}
+	foundAnomalies := 0
+	for i, pt := range sampled {
+		if pt.Anomaly {
+			foundAnomalies++
+		}
+		if i > 0 && pt.Timestamp < sampled[i-1].Timestamp {
+			t.Fatalf("sampled points out of chronological order at index %d", i)
+		}
+	}
+	if foundAnomalies != len(anomalyIds) {
+		t.Fatalf("expected all %d sparse anomalies preserved, got=%d", len(anomalyIds), foundAnomalies)
 	}
 }
 

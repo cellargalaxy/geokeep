@@ -97,8 +97,8 @@ func openDb(ctx context.Context, dbPath string) (*gorm.DB, error) {
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath, "err": err}).Error("打开数据库，异常")
 		return nil, errors.Errorf("打开数据库，异常: %+v", err)
 	}
-	sqlDb.SetMaxOpenConns(4)
-	sqlDb.SetMaxIdleConns(2)
+	sqlDb.SetMaxOpenConns(16)
+	sqlDb.SetMaxIdleConns(4)
 
 	gormDb, err := gorm.Open(gormlite.OpenDB(sqlDb), &gorm.Config{
 		NamingStrategy: schema.NamingStrategy{SingularTable: true},
@@ -114,6 +114,16 @@ func openDb(ctx context.Context, dbPath string) (*gorm.DB, error) {
 		_ = util.CloseDb(ctx, gormDb)
 		logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath, "err": err}).Error("打开数据库，自动建表异常")
 		return nil, errors.Errorf("打开数据库，自动建表异常: %+v", err)
+	}
+
+	// 清理旧版冗余单列索引与列序不佳的联合索引，统一由 (anomaly, timestamp) 索引承载
+	for _, dropStmt := range []string{
+		"DROP INDEX IF EXISTS idx_point_timestamp",
+		"DROP INDEX IF EXISTS idx_point_ts_anomaly",
+	} {
+		if err := gormDb.WithContext(ctx).Exec(dropStmt).Error; err != nil {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"sql": dropStmt, "err": err}).Warn("打开数据库，清理旧索引异常")
+		}
 	}
 
 	logrus.WithContext(ctx).WithFields(logrus.Fields{"dbPath": dbPath}).Info("打开数据库，完成")
