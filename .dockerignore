@@ -1,7 +1,7 @@
 .git
 log
 resource
-vibe
+doc/vibe
 *.log
 *.test
 web/node_modules
