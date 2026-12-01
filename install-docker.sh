@@ -58,6 +58,12 @@ for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GOPRO
     build_args+=(--build-arg "$var=${!var}")
   fi
 done
+if [ -n "${BUILD_MODE:-}" ]; then
+  build_args+=(--build-arg "BUILD_MODE=${BUILD_MODE}")
+elif [ -f ./geokeep ] && [ -s ./geokeep ]; then
+  echo "Found prebuilt binary ./geokeep, skipping frontend and Go build"
+  build_args+=(--build-arg BUILD_MODE=prebuilt)
+fi
 
 docker stop "$server_name" 2>/dev/null || true
 docker rm "$server_name" 2>/dev/null || true

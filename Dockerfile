@@ -1,3 +1,5 @@
+ARG BUILD_MODE=source
+
 FROM node:24-alpine AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json* ./
@@ -14,24 +16,24 @@ COPY . .
 COPY --from=web-builder /static/dist ./static/dist
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    if [ -s geokeep ]; then \
-        echo "Binary already exists, skipping build"; \
-        chmod +x geokeep; \
-        cp geokeep /geokeep; \
-    else \
-        echo "Building Go binary from source"; \
-        i=1; \
-        until go mod download; do \
-            if [ "$i" -ge 3 ]; then exit 1; fi; \
-            echo "go mod download failed (attempt $i), retrying..."; \
-            i=$((i + 1)); \
-            sleep 2; \
-        done; \
-        CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /geokeep .; \
-    fi
+    i=1; \
+    until go mod download; do \
+        if [ "$i" -ge 3 ]; then exit 1; fi; \
+        echo "go mod download failed (attempt $i), retrying..."; \
+        i=$((i + 1)); \
+        sleep 2; \
+    done && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /geokeep .
+
+FROM scratch AS binary-prebuilt
+COPY geokeep /geokeep
+
+FROM builder AS binary-source
+
+FROM binary-${BUILD_MODE} AS binary
 
 FROM alpine:3.21
-COPY --from=builder /geokeep /geokeep
+COPY --from=binary /geokeep /geokeep
 RUN chmod 755 /geokeep
 ARG TZ="Asia/Shanghai"
 ENV TZ=${TZ}

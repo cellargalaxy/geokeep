@@ -6,3 +6,4 @@ doc/vibe
 *.test
 web/node_modules
 static/dist
+.geokeep.bak.*
