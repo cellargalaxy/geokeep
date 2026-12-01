@@ -546,6 +546,34 @@ func TestThirdPartyProtocolsEdgeCasesRedactionAndReportBan(t *testing.T) {
 		t.Fatalf("expected 400 for malformed Overland JSON, got=%d", badOlRec.Code)
 	}
 
+	// Traccar 带 id 网址参数时，畸形 JSON 必须返回 400、无效坐标 JSON 必须返回 422，严禁回落误判为心跳 200 导致丢点
+	badTrJson := httptest.NewRequest(http.MethodPost, config.PathReportTraccar+"?id=dev1", strings.NewReader(`{"location":`))
+	badTrJson.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	badTrJson.Header.Set("Content-Type", "application/json")
+	badTrJsonRec := httptest.NewRecorder()
+	engine.ServeHTTP(badTrJsonRec, badTrJson)
+	if badTrJsonRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed Traccar JSON with id param, got=%d body=%s", badTrJsonRec.Code, badTrJsonRec.Body.String())
+	}
+
+	invalidTrJson := httptest.NewRequest(http.MethodPost, config.PathReportTraccar+"?id=dev1", strings.NewReader(`{"location":{"coords":{"latitude":"bad"}}}`))
+	invalidTrJson.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	invalidTrJson.Header.Set("Content-Type", "application/json")
+	invalidTrJsonRec := httptest.NewRecorder()
+	engine.ServeHTTP(invalidTrJsonRec, invalidTrJson)
+	if invalidTrJsonRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for unparseable Traccar JSON with id param, got=%d body=%s", invalidTrJsonRec.Code, invalidTrJsonRec.Body.String())
+	}
+
+	trJsonHb := httptest.NewRequest(http.MethodPost, config.PathReportTraccar, strings.NewReader(`{"id":"dev1","battery":85}`))
+	trJsonHb.Header.Set("X-API-Key", cfg.WriteUser.ApiKey)
+	trJsonHb.Header.Set("Content-Type", "application/json")
+	trJsonHbRec := httptest.NewRecorder()
+	engine.ServeHTTP(trJsonHbRec, trJsonHb)
+	if trJsonHbRec.Code != http.StatusOK || strings.TrimSpace(trJsonHbRec.Body.String()) != "[]" {
+		t.Fatalf("expected 200 [] for valid Traccar JSON heartbeat, got=%d body=%s", trJsonHbRec.Code, trJsonHbRec.Body.String())
+	}
+
 	// 3. Overland 历史停留补报过滤（departure_date 为过去年份时跳过，4001 年保留）
 	visitPayload := `{"locations":[
 		{"type":"Feature","geometry":{"type":"Point","coordinates":[121.40,31.20]},"properties":{"timestamp":"2023-11-15T01:00:00Z","action":"visit","departure_date":"2023-11-15T00:30:00Z"}},
@@ -612,6 +640,27 @@ func TestThirdPartyProtocolsEdgeCasesRedactionAndReportBan(t *testing.T) {
 	}
 	if err := json.Unmarshal(selRec.Body.Bytes(), &selEnv); err != nil || selEnv.Data.Total != 10103 {
 		t.Fatalf("expected total=10103 (historical visit filtered), got=%d body=%s", selEnv.Data.Total, selRec.Body.String())
+	}
+
+	// 验证查询与删除接口请求体体积上限拦截
+	bigMapBody := fmt.Sprintf(`{"start_time":0,"end_time":0,"pad":"%s"}`, strings.Repeat("a", maxQueryBodyBytes+1024))
+	bigMapReq := httptest.NewRequest(http.MethodPost, config.PathPointMap, strings.NewReader(bigMapBody))
+	bigMapReq.Header.Set("Content-Type", "application/json")
+	bigMapReq.AddCookie(writeCookie)
+	bigMapRec := httptest.NewRecorder()
+	engine.ServeHTTP(bigMapRec, bigMapReq)
+	if strings.Contains(bigMapRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected oversized map query body rejected, got=%s", bigMapRec.Body.String())
+	}
+
+	bigDelBody := fmt.Sprintf(`{"ids":[1],"pad":"%s"}`, strings.Repeat("a", maxDeleteBodyBytes+1024))
+	bigDelReq := httptest.NewRequest(http.MethodPost, config.PathPointDelete, strings.NewReader(bigDelBody))
+	bigDelReq.Header.Set("Content-Type", "application/json")
+	bigDelReq.AddCookie(writeCookie)
+	bigDelRec := httptest.NewRecorder()
+	engine.ServeHTTP(bigDelRec, bigDelReq)
+	if strings.Contains(bigDelRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected oversized delete body rejected, got=%s", bigDelRec.Body.String())
 	}
 
 	// 6. 上报密钥连续失败触发独立限流 429

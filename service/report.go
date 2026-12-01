@@ -140,19 +140,22 @@ func IngestOverland(ctx context.Context, body []byte) error {
 }
 
 func IngestTraccar(ctx context.Context, params map[string]string, body []byte) (bool, error) {
-	// 优先处理 JSON 负载（支持平铺 location 与嵌套 location.coords）
+	// 非表单请求体只要非空，就完全由 JSON 通道裁决，严禁解析失败或无坐标时回落到地址参数心跳造成静默丢点
 	trimmed := strings.TrimSpace(string(body))
-	if strings.HasPrefix(trimmed, "{") {
+	if trimmed != "" {
 		var raw map[string]any
-		if err := json.Unmarshal(body, &raw); err == nil {
-			if isTraccarHeartbeatMap(raw) {
-				return true, nil
-			}
-			if input, ok := parseTraccarJson(raw); ok {
-				_, err := IngestPoints(ctx, []model.PointInput{input})
-				return true, err
-			}
+		if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"err": err}).Warn("Traccar 上报，解析 JSON 报文异常")
+			return false, fmt.Errorf("%w: Traccar 报文解析失败: %v", ErrInvalidPayload, err)
 		}
+		if isTraccarHeartbeatMap(raw) {
+			return true, nil
+		}
+		if input, ok := parseTraccarJson(raw); ok {
+			_, err := IngestPoints(ctx, []model.PointInput{input})
+			return true, err
+		}
+		return false, nil
 	}
 
 	if isTraccarHeartbeatParams(params) {

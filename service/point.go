@@ -193,6 +193,51 @@ func (this *streamingPointSampler) finish() ([]*model.Point, bool) {
 	return this.items, this.simplified
 }
 
+type segmentAccumulator struct {
+	segments       [][][2]float64
+	vertexCount    int
+	baseThreshold  int
+	targetVertices int
+	nextThreshold  int
+	simplifyCalls  int
+	simplified     bool
+}
+
+func newSegmentAccumulator(baseThreshold, targetVertices int) *segmentAccumulator {
+	return &segmentAccumulator{
+		segments:       make([][][2]float64, 0, 32),
+		baseThreshold:  baseThreshold,
+		targetVertices: targetVertices,
+		nextThreshold:  baseThreshold,
+	}
+}
+
+func (this *segmentAccumulator) add(seg [][2]float64) {
+	if len(seg) < 2 {
+		return
+	}
+	this.segments = append(this.segments, seg)
+	this.vertexCount += len(seg)
+	if this.vertexCount > this.nextThreshold {
+		simplified, did := tool.SimplifyMapSegments(this.segments, this.targetVertices)
+		this.segments = simplified
+		this.vertexCount = 0
+		for _, item := range this.segments {
+			this.vertexCount += len(item)
+		}
+		this.simplifyCalls++
+		if did {
+			this.simplified = true
+		}
+		// 分段数量极大时压缩后顶点数仍可能超过固定阈值，按两倍上调下次触发阈值以维持线性均摊复杂度
+		next := this.vertexCount * 2
+		if next < this.baseThreshold {
+			next = this.baseThreshold
+		}
+		this.nextThreshold = next
+	}
+}
+
 func QueryMap(ctx context.Context, req model.PointMapReq) (any, error) {
 	var stats model.PointStats
 	var firstNormalTs, lastNormalTs int64
@@ -202,29 +247,13 @@ func QueryMap(ctx context.Context, req model.PointMapReq) (any, error) {
 
 	var lastNormal *model.Point
 	var currentSeg [][2]float64
-	rawSegments := make([][][2]float64, 0, 32)
-	rawVertexCount := 0
-	simplifiedSegIncremental := false
+	segAcc := newSegmentAccumulator(tool.MaxMapPolylineVertices*8, tool.MaxMapPolylineVertices*2)
 
 	normalSampler := newStreamingPointSampler(tool.MaxMapMarkerPoints)
 	anomalySampler := newStreamingPointSampler(tool.MaxMapMarkerPoints / 3)
 
 	flushSegment := func() {
-		if len(currentSeg) >= 2 {
-			rawSegments = append(rawSegments, currentSeg)
-			rawVertexCount += len(currentSeg)
-			if rawVertexCount > tool.MaxMapPolylineVertices*8 {
-				simplified, did := tool.SimplifyMapSegments(rawSegments, tool.MaxMapPolylineVertices*2)
-				rawSegments = simplified
-				rawVertexCount = 0
-				for _, seg := range rawSegments {
-					rawVertexCount += len(seg)
-				}
-				if did {
-					simplifiedSegIncremental = true
-				}
-			}
-		}
+		segAcc.add(currentSeg)
 		currentSeg = nil
 	}
 
@@ -293,11 +322,11 @@ func QueryMap(ctx context.Context, req model.PointMapReq) (any, error) {
 		stats.DurationSeconds = lastAnyTs - firstAnyTs
 	}
 
-	segments, simplifiedSeg := tool.SimplifyMapSegments(rawSegments, tool.MaxMapPolylineVertices)
+	segments, simplifiedSeg := tool.SimplifyMapSegments(segAcc.segments, tool.MaxMapPolylineVertices)
 	sampledNormals, normCompacted := normalSampler.finish()
 	sampledAnomalies, anomCompacted := anomalySampler.finish()
 	displayPoints, simplifiedPts := tool.MergeDownsampledMapPoints(sampledNormals, sampledAnomalies, tool.MaxMapMarkerPoints)
-	stats.Simplified = simplifiedSegIncremental || simplifiedSeg || normCompacted || anomCompacted || simplifiedPts
+	stats.Simplified = segAcc.simplified || simplifiedSeg || normCompacted || anomCompacted || simplifiedPts
 
 	return model.PointMapResp{
 		Points:   displayPoints,

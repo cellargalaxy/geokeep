@@ -11,14 +11,22 @@ import (
 )
 
 func Init(ctx context.Context) error {
-	scheduler := cron.New()
 	cronExpr := config.GetConfig(ctx).DbBackupCron
-	if _, err := scheduler.AddJob(cronExpr, new(BackupDbJob)); err != nil {
+	scheduler, err := newBackupScheduler(cronExpr)
+	if err != nil {
 		return err
 	}
 	scheduler.Start()
 	logrus.WithContext(ctx).WithFields(logrus.Fields{"dbBackupCron": cronExpr}).Info("定时任务，备份数据库")
 	return nil
+}
+
+func newBackupScheduler(cronExpr string) (*cron.Cron, error) {
+	scheduler := cron.New()
+	if _, err := scheduler.AddJob(cronExpr, new(BackupDbJob)); err != nil {
+		return nil, err
+	}
+	return scheduler, nil
 }
 
 type BackupDbJob struct {

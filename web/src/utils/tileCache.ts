@@ -183,7 +183,20 @@ async function writeCachedBuffer(key: string, data: ArrayBuffer): Promise<void> 
   }
 }
 
-async function pruneOldTiles(db: IDBDatabase): Promise<void> {
+export async function pruneTileCacheForTest(
+  maxTiles = MAX_CACHED_TILES,
+  pruneBatchSize = PRUNE_BATCH_SIZE,
+): Promise<void> {
+  const db = await openCacheDb()
+  if (!db) return
+  await pruneOldTiles(db, maxTiles, pruneBatchSize)
+}
+
+async function pruneOldTiles(
+  db: IDBDatabase,
+  maxTiles = MAX_CACHED_TILES,
+  pruneBatchSize = PRUNE_BATCH_SIZE,
+): Promise<void> {
   if (pruning) return
   pruning = true
   try {
@@ -212,9 +225,9 @@ async function pruneOldTiles(db: IDBDatabase): Promise<void> {
       req.onerror = () => resolve(0)
       tx.onabort = () => resolve(0)
     })
-    if (count <= MAX_CACHED_TILES) return
+    if (count <= maxTiles) return
 
-    const toDelete = Math.max(PRUNE_BATCH_SIZE, count - MAX_CACHED_TILES)
+    const toDelete = Math.max(pruneBatchSize, count - maxTiles)
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
       const store = tx.objectStore(STORE_NAME)

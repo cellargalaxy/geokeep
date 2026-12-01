@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"path/filepath"
 	"testing"
@@ -163,5 +164,66 @@ func TestStreamingPointSamplerCompactionAndTailPreservation(t *testing.T) {
 		if items[i].Id <= items[i-1].Id {
 			t.Fatalf("sampled ids not strictly increasing at %d: %d <= %d", i, items[i].Id, items[i-1].Id)
 		}
+	}
+}
+
+func TestSegmentAccumulatorDynamicThresholdPreventsQuadraticSimplification(t *testing.T) {
+	acc := newSegmentAccumulator(16, 4)
+	for i := 0; i < 1000; i++ {
+		baseLon := 121.0 + float64(i)*0.01
+		acc.add([][2]float64{
+			{baseLon, 31.0},
+			{baseLon + 0.001, 31.001},
+		})
+	}
+	if len(acc.segments) != 1000 {
+		t.Fatalf("expected 1000 segments retained, got=%d", len(acc.segments))
+	}
+	if !acc.simplified {
+		t.Fatalf("expected incremental simplification triggered")
+	}
+	// 动态倍增阈值应将 1000 个超限分段的抽稀触发次数控制在对数级（约 8 次），而非平方级的近千次
+	if acc.simplifyCalls > 12 {
+		t.Fatalf("expected logarithmic simplifyCalls <= 12, got=%d", acc.simplifyCalls)
+	}
+	if acc.nextThreshold < acc.vertexCount {
+		t.Fatalf("expected nextThreshold >= vertexCount, got next=%d vertices=%d", acc.nextThreshold, acc.vertexCount)
+	}
+}
+
+func TestBackupFailurePreservesExistingBackups(t *testing.T) {
+	ctx := context.Background()
+	backupErr := errors.New("disk full")
+
+	clearCalled := false
+	err := backupAndClear(
+		ctx,
+		func(context.Context) error { return backupErr },
+		func(context.Context) error {
+			clearCalled = true
+			return nil
+		},
+	)
+	if !errors.Is(err, backupErr) {
+		t.Fatalf("expected backup error propagated, got=%v", err)
+	}
+	if clearCalled {
+		t.Fatalf("ClearBackup must not be called when Backup fails")
+	}
+
+	clearCalled = false
+	err = backupAndClear(
+		ctx,
+		func(context.Context) error { return nil },
+		func(context.Context) error {
+			clearCalled = true
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected nil error when backup and clear succeed, got=%v", err)
+	}
+	if !clearCalled {
+		t.Fatalf("expected ClearBackup called after Backup succeeds")
 	}
 }

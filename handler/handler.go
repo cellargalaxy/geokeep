@@ -19,6 +19,11 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const (
+	maxQueryBodyBytes  = 64 * 1024
+	maxDeleteBodyBytes = 1 * 1024 * 1024
+)
+
 func Init(ctx context.Context) error {
 	engine := NewEngine(ctx)
 	addr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
@@ -48,12 +53,12 @@ func NewEngine(ctx context.Context) *gin.Engine {
 	engine.GET(config.PathAuthMe, requireAuth, Me)
 
 	// 数据查询、导出与写入接口
-	engine.POST(config.PathPointSelect, requireAuth, util.NewGinPost("位置点查询", service.SelectPoints))
-	engine.POST(config.PathPointMap, requireAuth, util.NewGinPost("地图轨迹查询", service.QueryMap))
-	engine.POST(config.PathPointCalendar, requireAuth, util.NewGinPost("日历高亮查询", service.QueryCalendar))
+	engine.POST(config.PathPointSelect, requireAuth, limitBodyBytes(maxQueryBodyBytes), util.NewGinPost("位置点查询", service.SelectPoints))
+	engine.POST(config.PathPointMap, requireAuth, limitBodyBytes(maxQueryBodyBytes), util.NewGinPost("地图轨迹查询", service.QueryMap))
+	engine.POST(config.PathPointCalendar, requireAuth, limitBodyBytes(maxQueryBodyBytes), util.NewGinPost("日历高亮查询", service.QueryCalendar))
 	engine.GET(config.PathPointExport, requireAuth, ExportPoints)
 	engine.POST(config.PathPointBatch, requireAuth, requireWrite, BatchInsertPoints)
-	engine.POST(config.PathPointDelete, requireAuth, requireWrite, util.NewGinPost("位置点批量删除", service.DeletePoints))
+	engine.POST(config.PathPointDelete, requireAuth, requireWrite, limitBodyBytes(maxDeleteBodyBytes), util.NewGinPost("位置点批量删除", service.DeletePoints))
 
 	// 第三方定位应用上报接口（独立限流与协议返回）
 	engine.POST(config.PathReportOwntracks, requireApiKey, ReportOwntracks)
@@ -93,6 +98,13 @@ func NewEngine(ctx context.Context) *gin.Engine {
 	})
 
 	return engine
+}
+
+func limitBodyBytes(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+		c.Next()
+	}
 }
 
 func fileExists(fsys fs.FS, name string) bool {

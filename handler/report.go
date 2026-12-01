@@ -147,6 +147,10 @@ func ReportTraccar(c *gin.Context) {
 
 	accepted, err := service.IngestTraccar(ctx, params, body)
 	if err != nil {
+		if errors.Is(err, service.ErrInvalidPayload) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

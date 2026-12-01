@@ -31,6 +31,7 @@ import { parseTrackText } from '../src/utils/parsers.ts'
 import { hashPasswordOffline, pbkdf2Sha256Fallback } from '../src/utils/password.ts'
 import {
   normalizeCacheKey,
+  pruneTileCacheForTest,
   registerTileCacheProtocol,
   resetTileCacheForTest,
   transformTileRequest,
@@ -273,6 +274,53 @@ function createMockIndexedDb(records) {
               records.set(rec.key, rec)
               queueMicrotask(() => tx.oncomplete && tx.oncomplete())
             },
+            delete(key) {
+              records.delete(key)
+            },
+            count() {
+              const req = { result: records.size, onsuccess: null, onerror: null }
+              queueMicrotask(() => req.onsuccess && req.onsuccess())
+              return req
+            },
+            index(field) {
+              return {
+                openKeyCursor(range) {
+                  const req = { result: null, onsuccess: null, onerror: null }
+                  const matched = Array.from(records.values())
+                    .filter((rec) => {
+                      if (!range) return true
+                      const val = rec[field]
+                      return range.open ? val < range.upper : val <= range.upper
+                    })
+                    .sort((a, b) => a[field] - b[field])
+                  let idx = 0
+                  const emitNext = () => {
+                    if (idx >= matched.length) {
+                      req.result = null
+                      if (req.onsuccess) req.onsuccess()
+                      if (tx.oncomplete) tx.oncomplete()
+                      return
+                    }
+                    const current = matched[idx++]
+                    let continued = false
+                    req.result = {
+                      key: current[field],
+                      primaryKey: current.key,
+                      continue() {
+                        continued = true
+                        queueMicrotask(emitNext)
+                      },
+                    }
+                    if (req.onsuccess) req.onsuccess()
+                    if (!continued && tx.oncomplete) {
+                      queueMicrotask(() => tx.oncomplete && tx.oncomplete())
+                    }
+                  }
+                  queueMicrotask(emitNext)
+                  return req
+                },
+              }
+            },
           }
         },
       }
@@ -372,6 +420,52 @@ test('tileCache falls back on IndexedDB onblocked, recovers on unblock, and hand
     resetTileCacheForTest()
     globalThis.indexedDB = prevIndexedDb
     globalThis.fetch = prevFetch
+  }
+})
+
+test('tileCache pruneOldTiles removes expired entries by savedAt and evicts oldest touched tiles above limit', async () => {
+  const prevIndexedDb = globalThis.indexedDB
+  const prevIdbKeyRange = globalThis.IDBKeyRange
+  try {
+    resetTileCacheForTest()
+    const now = Date.now()
+    const expiredMs = 31 * 24 * 60 * 60 * 1000
+    const records = new Map([
+      ['expired-1', { key: 'expired-1', data: new ArrayBuffer(4), savedAt: now - expiredMs - 2000, touchedAt: now - 10 }],
+      ['expired-2', { key: 'expired-2', data: new ArrayBuffer(4), savedAt: now - expiredMs - 1000, touchedAt: now - 20 }],
+      ['lru-oldest', { key: 'lru-oldest', data: new ArrayBuffer(4), savedAt: now - 1000, touchedAt: now - 5000 }],
+      ['lru-second', { key: 'lru-second', data: new ArrayBuffer(4), savedAt: now - 1000, touchedAt: now - 4000 }],
+      ['recent-1', { key: 'recent-1', data: new ArrayBuffer(4), savedAt: now - 1000, touchedAt: now - 3000 }],
+      ['recent-2', { key: 'recent-2', data: new ArrayBuffer(4), savedAt: now - 1000, touchedAt: now - 2000 }],
+      ['recent-3', { key: 'recent-3', data: new ArrayBuffer(4), savedAt: now - 1000, touchedAt: now - 1000 }],
+    ])
+    const mockDb = createMockIndexedDb(records)
+    globalThis.IDBKeyRange = {
+      upperBound(upper, open = false) {
+        return { upper, open }
+      },
+    }
+    globalThis.indexedDB = {
+      open() {
+        const req = {
+          result: mockDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onblocked: null,
+          onerror: null,
+        }
+        queueMicrotask(() => req.onsuccess && req.onsuccess())
+        return req
+      },
+    }
+
+    // 清理过期两条后余五条，超过上限三条时按最久未用顺序淘汰两条，仅保留最近访问的三条
+    await pruneTileCacheForTest(3, 2)
+    assert.deepEqual(Array.from(records.keys()).sort(), ['recent-1', 'recent-2', 'recent-3'])
+  } finally {
+    resetTileCacheForTest()
+    globalThis.indexedDB = prevIndexedDb
+    globalThis.IDBKeyRange = prevIdbKeyRange
   }
 })
 
