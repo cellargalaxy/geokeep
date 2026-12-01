@@ -5,16 +5,21 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { t } from '../i18n'
 import type { Lang, LocalPrefs, MapType, PointItem, PointStats, Theme } from '../types'
 import {
+  DEFAULT_3D_PITCH,
   DEFAULT_VERTICAL_FOV,
   GROUND_DEFAULT_EYE_HEIGHT,
   GROUND_DEFAULT_PITCH,
   GROUND_DEFAULT_ZOOM,
+  GROUND_HILLSHADE_LOD_CONFIG,
+  GROUND_IMAGERY_LOD_CONFIG,
   GROUND_MAX_EYE_HEIGHT,
   GROUND_MAX_PITCH,
   GROUND_MAX_ZOOM,
   GROUND_MIN_EYE_HEIGHT,
   GROUND_MIN_PITCH,
   GROUND_MIN_ZOOM,
+  GROUND_TERRAIN_LOD_CONFIG,
+  GROUND_VECTOR_LOD_CONFIG,
   TERRAIN_DEM_MAX_ZOOM,
   TERRAIN_EXAGGERATION,
   clamp,
@@ -24,6 +29,7 @@ import {
   groundEyeAltitudeMeters,
   groundLookDistanceForZoom,
   normalizeBearing,
+  resolveAerialPitch,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -59,7 +65,6 @@ let pendingFitAfterLoad = false
 let lastHandledFitTrigger = props.fitTrigger
 
 // 视角状态（与地图手势双向同步，2D 支持水平旋转，3D 支持俯视至 90° 与定点地面观景）
-const DEFAULT_3D_PITCH = 45
 const cameraPitch = ref(
   props.mapType === 'satellite3d' ? Math.max(props.initialViewport?.pitch ?? DEFAULT_3D_PITCH, 0) : 0,
 )
@@ -323,7 +328,7 @@ function ensureOverlayLayers() {
   }
 }
 
-function updatePlaybackMarker(forceFollow = false) {
+function updatePlaybackMarker(forceFollow = false, targetPitch?: number) {
   if (!map || !styleLoaded) return
   const src = map.getSource('geokeep-playback') as maplibregl.GeoJSONSource | undefined
   if (src) {
@@ -334,17 +339,24 @@ function updatePlaybackMarker(forceFollow = false) {
     const now = performance.now()
     if (forceFollow || now - lastCameraEaseMs > 90) {
       lastCameraEaseMs = now
-      map.easeTo({
+      const easeOpts: maplibregl.EaseToOptions = {
         center: coord,
         duration: forceFollow ? 350 : 120,
-      })
+      }
+      if (targetPitch !== undefined) {
+        easeOpts.pitch = targetPitch
+        cameraPitch.value = Math.round(targetPitch)
+      }
+      map.easeTo(easeOpts)
     }
   }
 }
 
 function fitToData() {
   if (!map || !styleLoaded || props.points.length === 0) return
-  if (groundView.value || pickingGroundPoint.value) {
+  const wasGroundView = groundView.value !== null
+  const prevOrbitPitch = savedOrbitCamera?.pitch
+  if (wasGroundView || pickingGroundPoint.value) {
     exitGroundView(false)
   }
   const renderable = props.points.filter(isValidRenderCoord)
@@ -362,7 +374,11 @@ function fitToData() {
     if (pt.latitude > maxLat) maxLat = pt.latitude
   }
   if (!Number.isFinite(minLng)) return
-  const targetPitch = props.mapType === 'satellite3d' ? (map.getPitch() > 0 ? map.getPitch() : DEFAULT_3D_PITCH) : 0
+  const targetPitch =
+    props.mapType === 'satellite3d'
+      ? resolveAerialPitch(map.getPitch(), prevOrbitPitch, wasGroundView)
+      : 0
+  cameraPitch.value = Math.round(targetPitch)
   if (minLng === maxLng && minLat === maxLat) {
     map.flyTo({
       center: [minLng, minLat],
@@ -406,11 +422,22 @@ function setMapDefaultInteractions(enabled: boolean) {
   }
 }
 
-// 地形 RTT 瓦片上限控制在 13 级并留出偏置，确保即便 8 倍光学缩放时渲染瓦片数也安全低于 MapLibre 30 槽 RenderPool 上限
-const groundTerrainLod = createGroundTileZoomCalculator(0.35, 13)
-const groundHillshadeLod = createGroundTileZoomCalculator(0.35, TERRAIN_DEM_MAX_ZOOM)
-const groundImageryLod = createGroundTileZoomCalculator(0.8, 15)
-const groundVectorLod = createGroundTileZoomCalculator(0, 14)
+const groundTerrainLod = createGroundTileZoomCalculator(
+  GROUND_TERRAIN_LOD_CONFIG.lodBias,
+  GROUND_TERRAIN_LOD_CONFIG.maxZoomCap,
+)
+const groundHillshadeLod = createGroundTileZoomCalculator(
+  GROUND_HILLSHADE_LOD_CONFIG.lodBias,
+  GROUND_HILLSHADE_LOD_CONFIG.maxZoomCap,
+)
+const groundImageryLod = createGroundTileZoomCalculator(
+  GROUND_IMAGERY_LOD_CONFIG.lodBias,
+  GROUND_IMAGERY_LOD_CONFIG.maxZoomCap,
+)
+const groundVectorLod = createGroundTileZoomCalculator(
+  GROUND_VECTOR_LOD_CONFIG.lodBias,
+  GROUND_VECTOR_LOD_CONFIG.maxZoomCap,
+)
 
 function setGroundTileLod(enabled: boolean) {
   if (!map || !styleLoaded) return
@@ -721,7 +748,9 @@ function togglePlay() {
     stopPlayback()
     return
   }
-  if (groundView.value || pickingGroundPoint.value) {
+  const wasGroundView = groundView.value !== null
+  const prevOrbitPitch = savedOrbitCamera?.pitch
+  if (wasGroundView || pickingGroundPoint.value) {
     exitGroundView(false)
   }
   if (playbackProgress.value >= playbackPoints.value.length - 1) {
@@ -729,8 +758,12 @@ function togglePlay() {
   }
   playing.value = true
   lastFrameMs = performance.now()
-  if (props.mapType === 'satellite3d' && map && map.getPitch() < 20) {
-    map.easeTo({ pitch: DEFAULT_3D_PITCH, duration: 500 })
+  if (props.mapType === 'satellite3d' && map) {
+    if (wasGroundView || map.getPitch() < 20 || map.getPitch() >= 80) {
+      const targetPitch = resolveAerialPitch(map.getPitch(), prevOrbitPitch, wasGroundView)
+      cameraPitch.value = Math.round(targetPitch)
+      map.easeTo({ pitch: targetPitch, duration: 500 })
+    }
   }
   rafId = requestAnimationFrame(stepPlayback)
 }
@@ -758,12 +791,17 @@ function stepPlayback(now: number) {
 }
 
 function onScrub(event: Event) {
+  let restorePitch: number | undefined
   if (groundView.value && followCamera.value) {
+    const prevOrbitPitch = savedOrbitCamera?.pitch
     exitGroundView(false)
+    if (props.mapType === 'satellite3d' && map) {
+      restorePitch = resolveAerialPitch(map.getPitch(), prevOrbitPitch, true)
+    }
   }
   const value = Number((event.target as HTMLInputElement).value)
   playbackProgress.value = value
-  updatePlaybackMarker(true)
+  updatePlaybackMarker(true, restorePitch)
 }
 
 function formatTime(ts: number | undefined): string {
@@ -945,13 +983,28 @@ watch(
       return
     }
     stopPlayback()
-    if (groundView.value || pickingGroundPoint.value) {
+    const groundAnchor = groundView.value
+      ? {
+          center: [groundView.value.lng, groundView.value.lat] as [number, number],
+          zoom: savedOrbitCamera?.zoom ?? Math.min(map.getZoom(), 14),
+        }
+      : null
+    if (groundAnchor || pickingGroundPoint.value) {
       exitGroundView(false)
     }
     // 切换样式前必须先停掉镜头动画并卸载 3D 地形，否则样式过渡期间触发地形深度绘制会导致渲染队列死锁黑屏
     map.stop()
     if (map.getTerrain()) {
       map.setTerrain(null)
+    }
+    if (groundAnchor && newMapType !== 'satellite3d') {
+      cameraPitch.value = 0
+      map.jumpTo({
+        center: groundAnchor.center,
+        zoom: groundAnchor.zoom,
+        pitch: 0,
+        bearing: map.getBearing(),
+      })
     }
     styleLoaded = false
     if (newMapType === 'satellite3d' && oldMapType !== 'satellite3d') {

@@ -12,7 +12,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: $0 [OPTIONS]"
       echo "  -s, --server_name <name>      Container name (default: geokeep)"
-      echo "  -p, --listen_port <host:port> Listen port (default: 127.0.0.1:7678)"
+      echo "  -p, --listen_port <host:port> Listen port (default: 127.0.0.1:7675)"
       echo "  -r, --resource <path|volume>  Resource mount path or volume (default: <server_name>_resource)"
       echo "  -t, --timezone <tz>           Container timezone (default: Asia/Shanghai)"
       echo "  -u, --user <uid[:gid]>        User and group UID:GID"
@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 server_name="${server_name:-geokeep}"
-listen_port="${listen_port:-127.0.0.1:7678}"
+listen_port="${listen_port:-127.0.0.1:7675}"
 resource="${resource:-${server_name}_resource}"
 timezone="${timezone:-Asia/Shanghai}"
 
@@ -66,7 +66,7 @@ docker run -d \
   --user "$host_uid:$host_gid" \
   -v log:/log \
   -v "$resource":/resource \
-  -p "$listen_port:7678" \
+  -p "$listen_port:7675" \
   -e server_name="$server_name" \
   -e TZ="$timezone" \
   "$server_name"

@@ -1,5 +1,7 @@
 export const TERRAIN_EXAGGERATION = 1.3
 export const TERRAIN_DEM_MAX_ZOOM = 12
+export const DEFAULT_3D_PITCH = 45
+export const AERIAL_MAX_SAFE_PITCH = 75
 export const DEFAULT_VERTICAL_FOV = 36.87
 export const GROUND_DEFAULT_PITCH = 90
 export const GROUND_MIN_PITCH = 60
@@ -10,6 +12,11 @@ export const GROUND_MAX_EYE_HEIGHT = 300
 export const GROUND_DEFAULT_ZOOM = 1
 export const GROUND_MIN_ZOOM = 0.7
 export const GROUND_MAX_ZOOM = 8
+// 地形 RTT 瓦片上限控制在 13 级并留出偏置，确保即便 8 倍光学缩放时渲染瓦片数也安全低于 MapLibre 30 槽 RenderPool 上限
+export const GROUND_TERRAIN_LOD_CONFIG = { lodBias: 0.35, maxZoomCap: 13 } as const
+export const GROUND_HILLSHADE_LOD_CONFIG = { lodBias: 0.35, maxZoomCap: TERRAIN_DEM_MAX_ZOOM } as const
+export const GROUND_IMAGERY_LOD_CONFIG = { lodBias: 0.8, maxZoomCap: 15 } as const
+export const GROUND_VECTOR_LOD_CONFIG = { lodBias: 0, maxZoomCap: 14 } as const
 // 前视瞄准基线距离设在 6 公里（随光学倍镜等比缩放）：
 // 1. MapLibre 图标/山峰地名在 5 倍中心距外会被透视阈值剔除，6 公里基线可让 1 倍视角下 30 公里内标注完整展示；
 // 2. 常规 14 级附近缩放层级能保证远处山体贴图上的道路、步道与轨迹线宽度保持可见像素，不再因过细而消失；
@@ -23,6 +30,24 @@ const EARTH_RADIUS_METERS = 6378137
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+// 计算退出定点观景或执行空中居中/回放时的安全三维俯视角度，避免保留 90° 平视在贴地模式下穿入山体
+export function resolveAerialPitch(
+  currentPitch: number,
+  savedOrbitPitch?: number,
+  exitingGroundView = false,
+): number {
+  if (exitingGroundView) {
+    if (savedOrbitPitch !== undefined && Number.isFinite(savedOrbitPitch) && savedOrbitPitch > 0) {
+      return Math.min(savedOrbitPitch, AERIAL_MAX_SAFE_PITCH)
+    }
+    return DEFAULT_3D_PITCH
+  }
+  if (!Number.isFinite(currentPitch) || currentPitch <= 0 || currentPitch >= 80) {
+    return DEFAULT_3D_PITCH
+  }
+  return currentPitch
 }
 
 export function wrapBearing(deg: number): number {

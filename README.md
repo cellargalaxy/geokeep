@@ -15,7 +15,7 @@ go build -o geokeep .
 ./geokeep
 ```
 
-首次启动时会自动生成 `resource/geokeep.yaml` 并在启动日志中打印一次初始用户名、随机密码与上报访问密钥。默认监听 `:7678`（可通过环境变量 `LISTEN_ADDR` 调整）。
+首次启动时会自动生成 `resource/geokeep.yaml` 并在启动日志中打印一次初始用户名、随机密码与上报访问密钥。默认监听 `:7675`（可通过环境变量 `LISTEN_ADDR` 调整）。
 
 ## 第三方定位应用上报接口
 

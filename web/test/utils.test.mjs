@@ -2,11 +2,16 @@ import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import test from 'node:test'
 import {
+  AERIAL_MAX_SAFE_PITCH,
+  DEFAULT_3D_PITCH,
   DEFAULT_VERTICAL_FOV,
   GROUND_BASE_LOOK_DISTANCE_METERS,
   GROUND_FAR_Z_METERS,
+  GROUND_IMAGERY_LOD_CONFIG,
   GROUND_MIN_EYE_HEIGHT,
   GROUND_NEAR_Z_METERS,
+  GROUND_TERRAIN_LOD_CONFIG,
+  GROUND_VECTOR_LOD_CONFIG,
   TERRAIN_DEM_MAX_ZOOM,
   TERRAIN_EXAGGERATION,
   computeGroundLookTarget,
@@ -15,6 +20,7 @@ import {
   groundEyeAltitudeMeters,
   groundLookDistanceForZoom,
   normalizeBearing,
+  resolveAerialPitch,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -232,8 +238,8 @@ test('tileCache normalizes OpenTopoMap mirrors and intercepts only cacheable HTT
     { url: 'https://tiles.openfreemap.org/styles/liberty' },
   )
   assert.deepEqual(
-    transformTileRequest('http://127.0.0.1:7678/api/points/map', 'Tile'),
-    { url: 'http://127.0.0.1:7678/api/points/map' },
+    transformTileRequest('http://127.0.0.1:7675/api/points/map', 'Tile'),
+    { url: 'http://127.0.0.1:7675/api/points/map' },
   )
 })
 
@@ -415,9 +421,18 @@ test('groundCamera normalizes bearing, computes optical FOV zoom, and aims horiz
 })
 
 test('createGroundTileZoomCalculator keeps near and distant mountains/routes crisp and computeGroundNearFarZ locks 3m..250km', () => {
-  const terrainCalc = createGroundTileZoomCalculator(0, 14)
-  const vectorCalc = createGroundTileZoomCalculator(0, 14)
-  const imageryCalc = createGroundTileZoomCalculator(0.8, 16)
+  const terrainCalc = createGroundTileZoomCalculator(
+    GROUND_TERRAIN_LOD_CONFIG.lodBias,
+    GROUND_TERRAIN_LOD_CONFIG.maxZoomCap,
+  )
+  const vectorCalc = createGroundTileZoomCalculator(
+    GROUND_VECTOR_LOD_CONFIG.lodBias,
+    GROUND_VECTOR_LOD_CONFIG.maxZoomCap,
+  )
+  const imageryCalc = createGroundTileZoomCalculator(
+    GROUND_IMAGERY_LOD_CONFIG.lodBias,
+    GROUND_IMAGERY_LOD_CONFIG.maxZoomCap,
+  )
   // 模拟 lat=31°、1x 光学倍镜（前视 6000m，对应 mapZoom≈13.88，terrainRTT centerZoom=12.88，vector=13.88，basemap=14.88）
   const circum = 40075016.68557849 * Math.cos((31 * Math.PI) / 180)
   const center1x = GROUND_BASE_LOOK_DISTANCE_METERS / circum
@@ -426,15 +441,15 @@ test('createGroundTileZoomCalculator keeps near and distant mountains/routes cri
   const dist40km = 40000 / circum
 
   // 90 度纯水平时 distanceToTileZ = 0，近处与远处均保持高精度且不退化到 0 级
-  assert.equal(Math.floor(terrainCalc(12.88, dist1km, 0, center1x, 36.87)), 14)
-  assert.ok(Math.floor(terrainCalc(12.88, dist10km, 0, center1x, 36.87)) >= TERRAIN_DEM_MAX_ZOOM)
-  assert.ok(Math.floor(terrainCalc(12.88, dist40km, 0, center1x, 36.87)) >= 10)
+  assert.equal(Math.floor(terrainCalc(12.88, dist1km, 0, center1x, 36.87)), GROUND_TERRAIN_LOD_CONFIG.maxZoomCap)
+  assert.ok(Math.floor(terrainCalc(12.88, dist10km, 0, center1x, 36.87)) >= TERRAIN_DEM_MAX_ZOOM - 1)
+  assert.ok(Math.floor(terrainCalc(12.88, dist40km, 0, center1x, 36.87)) >= 9)
   assert.ok(Math.floor(vectorCalc(13.88, dist10km, 0, center1x, 36.87)) >= 13)
   assert.ok(Math.floor(vectorCalc(13.88, dist40km, 0, center1x, 36.87)) >= 11)
 
-  // 近处受上限约束避免冗余细分
-  assert.equal(terrainCalc(12.88, 0, 0, center1x, 36.87), 14)
-  assert.equal(imageryCalc(14.88, 0, 0, center1x, 36.87), 16)
+  // 近处受线上实际槽位保护上限约束，避免 8x 缩放触及 MapLibre 30 槽 RenderPool 上限
+  assert.equal(terrainCalc(12.88, 0, 0, center1x, 36.87), GROUND_TERRAIN_LOD_CONFIG.maxZoomCap)
+  assert.equal(imageryCalc(14.88, 0, 0, center1x, 36.87), GROUND_IMAGERY_LOD_CONFIG.maxZoomCap)
 
   // 光学放大至 4x（前视 24km）时，40km 远峰瓦片层级应严格高于 1x（提升 2 级）
   const center4x = (GROUND_BASE_LOOK_DISTANCE_METERS * 4) / circum
@@ -456,8 +471,27 @@ test('createGroundTileZoomCalculator keeps near and distant mountains/routes cri
   const camToSeaPx = (look8x + highAlt / Math.cos((89.25 * Math.PI) / 180)) * pxPerMeter8x
   assert.ok(nfHigh.farZ > camToSeaPx * 2)
   assert.ok(Math.abs(nfHigh.nearZ / pxPerMeter8x - GROUND_NEAR_Z_METERS) < 1e-9)
+  // 低海拔叠加 60° 向下俯视与 8 倍缩放（目标海拔深负）时，裁剪面仍保持有效正区间且保底 250km
+  const downTarget = computeGroundLookTarget({ lng: 121.4, lat: 31.2 }, 50, 0, 60, look8x)
+  assert.ok(downTarget.targetAltitudeMeters < -20000)
+  const nfDown = computeGroundNearFarZ(c2c8x, look8x, 60, downTarget.targetAltitudeMeters)
+  const slantDown = look8x / Math.sin((60 * Math.PI) / 180)
+  const pxPerMeterDown = c2c8x / slantDown
+  assert.ok(Math.abs(nfDown.nearZ / pxPerMeterDown - GROUND_NEAR_Z_METERS) < 1e-9)
+  assert.ok(nfDown.farZ / pxPerMeterDown >= GROUND_FAR_Z_METERS - 1e-6)
+  assert.ok(nfDown.farZ > nfDown.nearZ)
   // 1 倍基线距离 6km 对应 MapLibre 5 倍透视裁剪范围 30km
   assert.ok(GROUND_BASE_LOOK_DISTANCE_METERS * 5 >= 30000)
+})
+
+test('resolveAerialPitch restores safe aerial pitch when exiting ground view or avoiding 90deg clipping', () => {
+  assert.equal(resolveAerialPitch(90, 52, true), 52)
+  assert.equal(resolveAerialPitch(90, 86, true), AERIAL_MAX_SAFE_PITCH)
+  assert.equal(resolveAerialPitch(90, undefined, true), DEFAULT_3D_PITCH)
+  assert.equal(resolveAerialPitch(90, 0, true), DEFAULT_3D_PITCH)
+  assert.equal(resolveAerialPitch(90, undefined, false), DEFAULT_3D_PITCH)
+  assert.equal(resolveAerialPitch(0, undefined, false), DEFAULT_3D_PITCH)
+  assert.equal(resolveAerialPitch(55, undefined, false), 55)
 })
 
 test('satellite3d style includes openmaptiles vector source and glyphs for road and label overlay', () => {

@@ -246,11 +246,22 @@ function onCalendarSelect(dateStr: string) {
   showCalendar.value = false
 }
 
-function triggerExport(format: ExportFormat) {
+async function triggerExport(format: ExportFormat) {
   showExportMenu.value = false
+  const { start, end } = timeRange.value
+  if (start > 0 && end > 0 && start > end) {
+    showToast(t(prefs.lang, 'invalidTimeRange'))
+    return
+  }
+  try {
+    await apiMe()
+  } catch (err) {
+    handleApiError(err)
+    return
+  }
   const url = buildExportUrl({
-    start_time: timeRange.value.start,
-    end_time: timeRange.value.end,
+    start_time: start,
+    end_time: end,
     include_anomaly: prefs.showAnomalies,
     format,
   })
