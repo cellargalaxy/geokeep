@@ -24,7 +24,13 @@ done
 
 server_name="${server_name:-geokeep}"
 listen_port="${listen_port:-127.0.0.1:7675}"
-resource="${resource:-${server_name}_resource}"
+default_resource="${server_name}_resource"
+if [[ -z "$resource" ]]; then
+  read -r -p "Enter /resource mount path or volume (default: ${default_resource}): " input_resource || true
+  input_resource="${input_resource#"${input_resource%%[![:space:]]*}"}"
+  input_resource="${input_resource%"${input_resource##*[![:space:]]}"}"
+  resource="${input_resource:-$default_resource}"
+fi
 timezone="${timezone:-Asia/Shanghai}"
 
 default_uid="${SUDO_UID:-$(id -u)}"
@@ -40,16 +46,19 @@ if [[ -n "$user" ]]; then
   fi
 fi
 
-if [[ "$resource" == ./* || "$resource" == ../* ]]; then
-  resource=$(cd "$resource" 2>/dev/null && pwd || echo "$PWD/$resource")
+if [[ "$resource" == "~" ]]; then
+  resource="$HOME"
+elif [[ "$resource" == "~/"* ]]; then
+  resource="${HOME}/${resource#\~/}"
 fi
 
 docker volume create log >/dev/null
-if [[ "$resource" != /* && "$resource" != .* ]]; then
-  docker volume create "$resource" >/dev/null
-else
-  mkdir -p "$resource"
+if [[ "$resource" == */* || "$resource" == "." || "$resource" == ".." ]]; then
+  mkdir -p "$resource" || exit 1
+  resource="$(cd "$resource" && pwd)" || exit 1
   chown -R "$host_uid:$host_gid" "$resource" 2>/dev/null || true
+else
+  docker volume create "$resource" >/dev/null
 fi
 
 build_args=()
