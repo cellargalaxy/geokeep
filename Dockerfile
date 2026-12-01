@@ -47,7 +47,7 @@ RUN if getent group ${GID} >/dev/null 2>&1; then \
     fi && \
     mkdir -p /log /resource && \
     chown -R ${UID}:${GID} /log /resource && \
-    chmod 777 /log /resource
+    chmod 700 /log /resource
 
 VOLUME /log
 VOLUME /resource

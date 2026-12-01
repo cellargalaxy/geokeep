@@ -22,6 +22,7 @@ import {
   GROUND_VECTOR_LOD_CONFIG,
   TERRAIN_DEM_MAX_ZOOM,
   TERRAIN_EXAGGERATION,
+  type PendingAerialPitchTransition,
   clamp,
   computeGroundLookTarget,
   computeGroundNearFarZ,
@@ -30,6 +31,7 @@ import {
   groundLookDistanceForZoom,
   normalizeBearing,
   resolveAerialPitch,
+  resolvePlaybackFollowPitch,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -105,6 +107,7 @@ const playbackProgress = ref(0)
 let rafId: number | null = null
 let lastFrameMs = 0
 let lastCameraEaseMs = 0
+let pendingAerialPitch: PendingAerialPitchTransition | null = null
 
 function isValidRenderCoord(pt: Pick<PointItem, 'latitude' | 'longitude'>): boolean {
   return (
@@ -337,15 +340,33 @@ function updatePlaybackMarker(forceFollow = false, targetPitch?: number) {
   const coord = currentCoord.value
   if (coord && followCamera.value && (playing.value || forceFollow)) {
     const now = performance.now()
+    let effectivePitch = targetPitch
+    if (effectivePitch !== undefined) {
+      pendingAerialPitch = { pitch: effectivePitch, untilMs: now + 380 }
+    } else if (pendingAerialPitch) {
+      const decision = resolvePlaybackFollowPitch(
+        pendingAerialPitch,
+        map.getPitch(),
+        now,
+        forceFollow,
+      )
+      pendingAerialPitch = decision.nextPending
+      if (decision.skipEase) {
+        return
+      }
+      if (decision.pitch !== undefined) {
+        effectivePitch = decision.pitch
+      }
+    }
     if (forceFollow || now - lastCameraEaseMs > 90) {
       lastCameraEaseMs = now
       const easeOpts: maplibregl.EaseToOptions = {
         center: coord,
         duration: forceFollow ? 350 : 120,
       }
-      if (targetPitch !== undefined) {
-        easeOpts.pitch = targetPitch
-        cameraPitch.value = Math.round(targetPitch)
+      if (effectivePitch !== undefined) {
+        easeOpts.pitch = effectivePitch
+        cameraPitch.value = Math.round(effectivePitch)
       }
       map.easeTo(easeOpts)
     }
@@ -354,6 +375,7 @@ function updatePlaybackMarker(forceFollow = false, targetPitch?: number) {
 
 function fitToData() {
   if (!map || !styleLoaded || props.points.length === 0) return
+  pendingAerialPitch = null
   const wasGroundView = groundView.value !== null
   const prevOrbitPitch = savedOrbitCamera?.pitch
   if (wasGroundView || pickingGroundPoint.value) {
@@ -666,6 +688,7 @@ function onKeyDown(event: KeyboardEvent) {
 }
 
 function onPitchInput(event: Event) {
+  pendingAerialPitch = null
   const val = Number((event.target as HTMLInputElement).value)
   if (groundView.value) {
     groundPitch = clamp(val, GROUND_MIN_PITCH, GROUND_MAX_PITCH)
@@ -717,6 +740,7 @@ function rotateBearing(delta: number) {
 
 function resetCamera() {
   if (!map || !styleLoaded) return
+  pendingAerialPitch = null
   if (groundView.value) {
     groundBearing = 0
     groundPitch = GROUND_DEFAULT_PITCH
@@ -736,6 +760,7 @@ function resetCamera() {
 
 function stopPlayback() {
   playing.value = false
+  pendingAerialPitch = null
   if (rafId !== null) {
     cancelAnimationFrame(rafId)
     rafId = null
@@ -757,12 +782,19 @@ function togglePlay() {
     playbackProgress.value = 0
   }
   playing.value = true
-  lastFrameMs = performance.now()
+  const now = performance.now()
+  lastFrameMs = now
   if (props.mapType === 'satellite3d' && map) {
     if (wasGroundView || map.getPitch() < 20 || map.getPitch() >= 80) {
       const targetPitch = resolveAerialPitch(map.getPitch(), prevOrbitPitch, wasGroundView)
       cameraPitch.value = Math.round(targetPitch)
-      map.easeTo({ pitch: targetPitch, duration: 500 })
+      const easeOpts: maplibregl.EaseToOptions = { pitch: targetPitch, duration: 500 }
+      if (followCamera.value && currentCoord.value) {
+        easeOpts.center = currentCoord.value
+      }
+      pendingAerialPitch = { pitch: targetPitch, untilMs: now + 520 }
+      lastCameraEaseMs = now
+      map.easeTo(easeOpts)
     }
   }
   rafId = requestAnimationFrame(stepPlayback)

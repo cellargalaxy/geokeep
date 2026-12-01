@@ -50,6 +50,39 @@ export function resolveAerialPitch(
   return currentPitch
 }
 
+export interface PendingAerialPitchTransition {
+  pitch: number
+  untilMs: number
+}
+
+// 在三维俯角恢复过渡窗口内协调后续镜头跟随，防止自动播放首帧或连续拖动进度条打断未完成的俯角动画
+export function resolvePlaybackFollowPitch(
+  pending: PendingAerialPitchTransition | null,
+  currentPitch: number,
+  nowMs: number,
+  forceFollow: boolean,
+): {
+  skipEase: boolean
+  pitch?: number
+  nextPending: PendingAerialPitchTransition | null
+} {
+  if (!pending) {
+    return { skipEase: false, nextPending: null }
+  }
+  const settled = Number.isFinite(currentPitch) && Math.abs(currentPitch - pending.pitch) <= 1
+  if (settled || nowMs >= pending.untilMs) {
+    return { skipEase: false, nextPending: null }
+  }
+  if (!forceFollow) {
+    return { skipEase: true, nextPending: pending }
+  }
+  return {
+    skipEase: false,
+    pitch: pending.pitch,
+    nextPending: { pitch: pending.pitch, untilMs: Math.max(pending.untilMs, nowMs + 380) },
+  }
+}
+
 export function wrapBearing(deg: number): number {
   let val = (((deg + 180) % 360) + 360) % 360 - 180
   if (val === -180) val = 180

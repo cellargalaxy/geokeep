@@ -21,6 +21,7 @@ import {
   groundLookDistanceForZoom,
   normalizeBearing,
   resolveAerialPitch,
+  resolvePlaybackFollowPitch,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -492,6 +493,33 @@ test('resolveAerialPitch restores safe aerial pitch when exiting ground view or 
   assert.equal(resolveAerialPitch(90, undefined, false), DEFAULT_3D_PITCH)
   assert.equal(resolveAerialPitch(0, undefined, false), DEFAULT_3D_PITCH)
   assert.equal(resolveAerialPitch(55, undefined, false), 55)
+})
+
+test('resolvePlaybackFollowPitch protects pitch recovery during autoplay and continuous scrub', () => {
+  const pending = { pitch: 45, untilMs: 1520 }
+
+  // 自动播放首帧（16ms 后，当前俯角仍在 88°）：必须跳过追随 easeTo，避免腰斩 500ms 俯角恢复动画
+  const autoMid = resolvePlaybackFollowPitch(pending, 88, 1016, false)
+  assert.equal(autoMid.skipEase, true)
+  assert.equal(autoMid.pitch, undefined)
+  assert.deepEqual(autoMid.nextPending, pending)
+
+  // 连续拖动进度条（forceFollow=true，俯角仍在 86°）：不跳过平移，但必须持续携带目标俯角并延展窗口
+  const scrubMid = resolvePlaybackFollowPitch(pending, 86, 1200, true)
+  assert.equal(scrubMid.skipEase, false)
+  assert.equal(scrubMid.pitch, 45)
+  assert.ok(scrubMid.nextPending && scrubMid.nextPending.untilMs >= 1580)
+
+  // 俯角收敛至目标 1° 以内后立刻结束过渡，恢复常规跟随
+  const settled = resolvePlaybackFollowPitch(pending, 45.6, 1300, false)
+  assert.equal(settled.skipEase, false)
+  assert.equal(settled.pitch, undefined)
+  assert.equal(settled.nextPending, null)
+
+  // 超过截止时刻自动结束过渡，不永久阻塞跟随
+  const expired = resolvePlaybackFollowPitch(pending, 60, 1520, false)
+  assert.equal(expired.skipEase, false)
+  assert.equal(expired.nextPending, null)
 })
 
 test('satellite3d style includes openmaptiles vector source and glyphs for road and label overlay', () => {
