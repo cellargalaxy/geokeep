@@ -27,9 +27,130 @@ export const GROUND_NEAR_Z_METERS = 3
 export const GROUND_FAR_Z_METERS = 250000
 
 const EARTH_RADIUS_METERS = 6378137
+const MEAN_EARTH_RADIUS_METERS = 6371000
+export const PLAYBACK_TRACK_GAP_SECONDS = 1800
+export const PLAYBACK_TRACK_GAP_METERS = 25000
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+export function haversineMeters(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number {
+  if (lat1 === lat2 && lon1 === lon2) {
+    return 0
+  }
+  const lat1Rad = (lat1 * Math.PI) / 180
+  const lat2Rad = (lat2 * Math.PI) / 180
+  const dLat = ((lat2 - lat1) * Math.PI) / 180
+  const dLon = ((lon2 - lon1) * Math.PI) / 180
+  const sinLat = Math.sin(dLat / 2)
+  const sinLon = Math.sin(dLon / 2)
+  const a = clamp(
+    sinLat * sinLat + Math.cos(lat1Rad) * Math.cos(lat2Rad) * sinLon * sinLon,
+    0,
+    1,
+  )
+  return 2 * MEAN_EARTH_RADIUS_METERS * Math.asin(Math.sqrt(a))
+}
+
+export interface PlaybackCoordPoint {
+  latitude: number
+  longitude: number
+  timestamp: number
+  anomaly?: boolean
+}
+
+// 计算轨迹回放光标坐标：遵循与后端一致的 30 分钟 / 25 公里断段规则，且不对异常漂移点做线性插值
+export function interpolatePlaybackCoord(
+  points: readonly PlaybackCoordPoint[],
+  progress: number,
+): [number, number] | null {
+  if (points.length === 0) return null
+  const clampedProgress = clamp(progress, 0, points.length - 1)
+  const idx = Math.floor(clampedProgress)
+  const nextIdx = Math.min(points.length - 1, idx + 1)
+  const a = points[idx]
+  const b = points[nextIdx]
+  if (
+    idx === nextIdx ||
+    Boolean(a.anomaly) ||
+    Boolean(b.anomaly) ||
+    b.timestamp - a.timestamp > PLAYBACK_TRACK_GAP_SECONDS ||
+    haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude) > PLAYBACK_TRACK_GAP_METERS
+  ) {
+    return [a.longitude, a.latitude]
+  }
+  const frac = clampedProgress - idx
+  return [
+    a.longitude + (b.longitude - a.longitude) * frac,
+    a.latitude + (b.latitude - a.latitude) * frac,
+  ]
+}
+
+export type PendingCameraTransition = 'to3d' | 'to2d' | null
+
+export interface StyleLoadCameraState {
+  pendingFitAfterLoad: boolean
+  pendingCameraTransition: PendingCameraTransition
+  didInitialFit: boolean
+  hasInitialViewport: boolean
+  hasPoints: boolean
+}
+
+export interface StyleLoadCameraDecision {
+  action: 'fit' | 'to3d' | 'to2d' | 'none'
+  nextPendingFitAfterLoad: boolean
+  nextPendingCameraTransition: PendingCameraTransition
+  nextDidInitialFit: boolean
+}
+
+// 底图样式加载完成后的视角动作决策：有待居中数据请求时优先 fitToData（其内部已处理目标 2D/3D 俯角），避免被维度切换吞掉并残留脏标志
+export function resolveStyleLoadCameraAction(
+  state: StyleLoadCameraState,
+): StyleLoadCameraDecision {
+  if (state.pendingFitAfterLoad && state.hasPoints) {
+    return {
+      action: 'fit',
+      nextPendingFitAfterLoad: false,
+      nextPendingCameraTransition: null,
+      nextDidInitialFit: true,
+    }
+  }
+  if (state.pendingCameraTransition === 'to3d') {
+    return {
+      action: 'to3d',
+      nextPendingFitAfterLoad: state.pendingFitAfterLoad,
+      nextPendingCameraTransition: null,
+      nextDidInitialFit: state.didInitialFit,
+    }
+  }
+  if (state.pendingCameraTransition === 'to2d') {
+    return {
+      action: 'to2d',
+      nextPendingFitAfterLoad: state.pendingFitAfterLoad,
+      nextPendingCameraTransition: null,
+      nextDidInitialFit: state.didInitialFit,
+    }
+  }
+  if (!state.didInitialFit && !state.hasInitialViewport && state.hasPoints) {
+    return {
+      action: 'fit',
+      nextPendingFitAfterLoad: false,
+      nextPendingCameraTransition: null,
+      nextDidInitialFit: true,
+    }
+  }
+  return {
+    action: 'none',
+    nextPendingFitAfterLoad: state.pendingFitAfterLoad,
+    nextPendingCameraTransition: state.pendingCameraTransition,
+    nextDidInitialFit: state.didInitialFit,
+  }
 }
 
 // 计算退出定点观景或执行空中居中/回放时的安全三维俯视角度，避免保留 90° 平视在贴地模式下穿入山体

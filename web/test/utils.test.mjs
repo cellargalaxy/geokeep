@@ -19,9 +19,12 @@ import {
   createGroundTileZoomCalculator,
   groundEyeAltitudeMeters,
   groundLookDistanceForZoom,
+  haversineMeters,
+  interpolatePlaybackCoord,
   normalizeBearing,
   resolveAerialPitch,
   resolvePlaybackFollowPitch,
+  resolveStyleLoadCameraAction,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -178,6 +181,36 @@ test('parseTrackText parses GeoJSON Point/LineString and rejects null/empty coor
   assert.equal(parsed.points[0].speed, 30)
   assert.equal(parsed.points[1].altitude, 55.2)
   assert.equal(parsed.points[1].latitude, 31.24)
+})
+
+test('parseTrackText safely skips null or malformed GeoJSON features and properties', () => {
+  const geojson = JSON.stringify({
+    type: 'FeatureCollection',
+    features: [
+      null,
+      'invalid-entry',
+      [],
+      { type: 'Feature', geometry: null, properties: { timestamp: 1700000000 } },
+      { type: 'Feature', geometry: [], properties: { timestamp: 1700000000 } },
+      { type: 'Feature', geometry: { type: 'Point', coordinates: [121.47, 31.23] }, properties: null },
+      { type: 'Feature', geometry: { type: 'Point', coordinates: [121.47, 31.23] }, properties: ['bad'] },
+      {
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [121.49, 31.26, 12.5] },
+        properties: { timestamp: 1700000120 },
+      },
+    ],
+  })
+
+  const parsed = parseTrackText(geojson)
+  assert.equal(parsed.format, 'geojson')
+  assert.equal(parsed.points.length, 1)
+  assert.deepEqual(parsed.points[0], {
+    timestamp: 1700000120,
+    latitude: 31.26,
+    longitude: 121.49,
+    altitude: 12.5,
+  })
 })
 
 test('offline PBKDF2-SHA256 matches Node crypto and shared Go verification vector', async () => {
@@ -624,4 +657,107 @@ test('satellite3d style includes openmaptiles vector source and glyphs for road 
   assert.ok(style.sources.openmaptiles)
   assert.ok(style.sources.terrainDem)
   assert.ok(style.sources.hillshadeDem)
+})
+
+test('interpolatePlaybackCoord enforces 1800s/25km track gaps and never interpolates anomaly points', () => {
+  assert.equal(interpolatePlaybackCoord([], 0), null)
+  assert.equal(haversineMeters(31.23, 121.47, 31.23, 121.47), 0)
+  // 纬度 1 度约 111.2 公里
+  const oneDegLat = haversineMeters(31, 121, 32, 121)
+  assert.ok(oneDegLat > 110000 && oneDegLat < 112000)
+
+  const normalPair = [
+    { latitude: 31.23, longitude: 121.47, timestamp: 1000, anomaly: false },
+    { latitude: 31.24, longitude: 121.49, timestamp: 1120, anomaly: false },
+  ]
+  const mid = interpolatePlaybackCoord(normalPair, 0.5)
+  assert.ok(mid)
+  assert.ok(Math.abs(mid[0] - 121.48) < 1e-9)
+  assert.ok(Math.abs(mid[1] - 31.235) < 1e-9)
+
+  // 超过 30 分钟不插值
+  const timeGapPair = [
+    { latitude: 31.23, longitude: 121.47, timestamp: 1000, anomaly: false },
+    { latitude: 31.24, longitude: 121.49, timestamp: 2801, anomaly: false },
+  ]
+  assert.deepEqual(interpolatePlaybackCoord(timeGapPair, 0.5), [121.47, 31.23])
+
+  // 时间差 <= 30 分钟但空间距离 > 25 公里（约 33 公里）不插值
+  const distGapPair = [
+    { latitude: 31.0, longitude: 121.0, timestamp: 1000, anomaly: false },
+    { latitude: 31.3, longitude: 121.0, timestamp: 1600, anomaly: false },
+  ]
+  assert.deepEqual(interpolatePlaybackCoord(distGapPair, 0.5), [121.0, 31.0])
+
+  // 起点或终点为异常点时不插值
+  const toAnomaly = [
+    { latitude: 31.23, longitude: 121.47, timestamp: 1000, anomaly: false },
+    { latitude: 31.24, longitude: 121.49, timestamp: 1060, anomaly: true },
+  ]
+  assert.deepEqual(interpolatePlaybackCoord(toAnomaly, 0.5), [121.47, 31.23])
+  const fromAnomaly = [
+    { latitude: 31.24, longitude: 121.49, timestamp: 1060, anomaly: true },
+    { latitude: 31.23, longitude: 121.47, timestamp: 1120, anomaly: false },
+  ]
+  assert.deepEqual(interpolatePlaybackCoord(fromAnomaly, 0.5), [121.49, 31.24])
+})
+
+test('resolveStyleLoadCameraAction prioritizes pendingFitAfterLoad over 2D/3D transition and clears stale flags', () => {
+  const fitOverTo3d = resolveStyleLoadCameraAction({
+    pendingFitAfterLoad: true,
+    pendingCameraTransition: 'to3d',
+    didInitialFit: false,
+    hasInitialViewport: true,
+    hasPoints: true,
+  })
+  assert.deepEqual(fitOverTo3d, {
+    action: 'fit',
+    nextPendingFitAfterLoad: false,
+    nextPendingCameraTransition: null,
+    nextDidInitialFit: true,
+  })
+
+  const fitOverTo2d = resolveStyleLoadCameraAction({
+    pendingFitAfterLoad: true,
+    pendingCameraTransition: 'to2d',
+    didInitialFit: true,
+    hasInitialViewport: true,
+    hasPoints: true,
+  })
+  assert.deepEqual(fitOverTo2d, {
+    action: 'fit',
+    nextPendingFitAfterLoad: false,
+    nextPendingCameraTransition: null,
+    nextDidInitialFit: true,
+  })
+
+  // 无点数据时先执行 3D 俯角过渡并保留待居中标记
+  const emptyPointsTo3d = resolveStyleLoadCameraAction({
+    pendingFitAfterLoad: true,
+    pendingCameraTransition: 'to3d',
+    didInitialFit: false,
+    hasInitialViewport: true,
+    hasPoints: false,
+  })
+  assert.deepEqual(emptyPointsTo3d, {
+    action: 'to3d',
+    nextPendingFitAfterLoad: true,
+    nextPendingCameraTransition: null,
+    nextDidInitialFit: false,
+  })
+
+  // 无待居中时正常执行 2D 过渡
+  const plainTo2d = resolveStyleLoadCameraAction({
+    pendingFitAfterLoad: false,
+    pendingCameraTransition: 'to2d',
+    didInitialFit: true,
+    hasInitialViewport: true,
+    hasPoints: true,
+  })
+  assert.deepEqual(plainTo2d, {
+    action: 'to2d',
+    nextPendingFitAfterLoad: false,
+    nextPendingCameraTransition: null,
+    nextDidInitialFit: true,
+  })
 })

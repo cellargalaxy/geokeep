@@ -71,9 +71,9 @@ function parseGeojsonText(text: string): PointInput[] {
     throw new Error('Invalid GeoJSON object')
   }
   const record = obj as Record<string, unknown>
-  let features: Record<string, unknown>[] = []
+  let features: unknown[] = []
   if (record.type === 'FeatureCollection' && Array.isArray(record.features)) {
-    features = record.features as Record<string, unknown>[]
+    features = record.features
   } else if (record.type === 'Feature') {
     features = [record]
   } else {
@@ -81,10 +81,18 @@ function parseGeojsonText(text: string): PointInput[] {
   }
 
   const points: PointInput[] = []
-  for (const feature of features) {
-    const geom = feature.geometry as Record<string, unknown> | undefined
-    const props = (feature.properties as Record<string, unknown> | undefined) ?? {}
-    if (!geom || typeof geom.type !== 'string') continue
+  for (const rawFeature of features) {
+    if (!rawFeature || typeof rawFeature !== 'object' || Array.isArray(rawFeature)) continue
+    const feature = rawFeature as Record<string, unknown>
+    const rawGeom = feature.geometry
+    if (!rawGeom || typeof rawGeom !== 'object' || Array.isArray(rawGeom)) continue
+    const geom = rawGeom as Record<string, unknown>
+    if (typeof geom.type !== 'string') continue
+    const rawProps = feature.properties
+    const props =
+      rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)
+        ? (rawProps as Record<string, unknown>)
+        : {}
 
     if (geom.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
       const ts = extractTimestamp(props)

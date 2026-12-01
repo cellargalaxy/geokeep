@@ -23,15 +23,18 @@ import {
   TERRAIN_DEM_MAX_ZOOM,
   TERRAIN_EXAGGERATION,
   type PendingAerialPitchTransition,
+  type PendingCameraTransition,
   clamp,
   computeGroundLookTarget,
   computeGroundNearFarZ,
   createGroundTileZoomCalculator,
   groundEyeAltitudeMeters,
   groundLookDistanceForZoom,
+  interpolatePlaybackCoord,
   normalizeBearing,
   resolveAerialPitch,
   resolvePlaybackFollowPitch,
+  resolveStyleLoadCameraAction,
   terrainToRealElevation,
   wrapBearing,
   zoomFactorToFov,
@@ -61,7 +64,7 @@ const emit = defineEmits<{
 const mapContainer = ref<HTMLDivElement | null>(null)
 let map: maplibregl.Map | null = null
 let styleLoaded = false
-let pendingCameraTransition: 'to3d' | 'to2d' | null = null
+let pendingCameraTransition: PendingCameraTransition = null
 let didInitialFit = false
 let pendingFitAfterLoad = false
 let lastHandledFitTrigger = props.fitTrigger
@@ -133,20 +136,7 @@ const currentPoint = computed<PointItem | null>(() => {
 })
 
 const currentCoord = computed<[number, number] | null>(() => {
-  const list = playbackPoints.value
-  if (list.length === 0) return null
-  const idx = Math.min(list.length - 1, Math.max(0, Math.floor(playbackProgress.value)))
-  const nextIdx = Math.min(list.length - 1, idx + 1)
-  const a = list[idx]
-  const b = list[nextIdx]
-  if (idx === nextIdx || b.timestamp - a.timestamp > 1800) {
-    return [a.longitude, a.latitude]
-  }
-  const frac = playbackProgress.value - idx
-  return [
-    a.longitude + (b.longitude - a.longitude) * frac,
-    a.latitude + (b.latitude - a.latitude) * frac,
-  ]
+  return interpolatePlaybackCoord(playbackPoints.value, playbackProgress.value)
 })
 
 function buildTrackGeoJson(): GeoJSON.FeatureCollection {
@@ -926,21 +916,24 @@ onMounted(() => {
     }
     ensureOverlayLayers()
 
-    if (pendingCameraTransition === 'to3d') {
-      pendingCameraTransition = null
+    const decision = resolveStyleLoadCameraAction({
+      pendingFitAfterLoad,
+      pendingCameraTransition,
+      didInitialFit,
+      hasInitialViewport: Boolean(vp),
+      hasPoints: props.points.length > 0,
+    })
+    pendingFitAfterLoad = decision.nextPendingFitAfterLoad
+    pendingCameraTransition = decision.nextPendingCameraTransition
+    didInitialFit = decision.nextDidInitialFit
+    if (decision.action === 'fit') {
+      fitToData()
+    } else if (decision.action === 'to3d') {
       cameraPitch.value = DEFAULT_3D_PITCH
       map.easeTo({ pitch: DEFAULT_3D_PITCH, duration: 500 })
-    } else if (pendingCameraTransition === 'to2d') {
-      pendingCameraTransition = null
+    } else if (decision.action === 'to2d') {
       cameraPitch.value = 0
       map.easeTo({ pitch: 0, duration: 400 })
-    } else if (pendingFitAfterLoad && props.points.length > 0) {
-      pendingFitAfterLoad = false
-      didInitialFit = true
-      fitToData()
-    } else if (!didInitialFit && !vp && props.points.length > 0) {
-      didInitialFit = true
-      fitToData()
     }
   })
 
