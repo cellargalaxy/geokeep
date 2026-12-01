@@ -54,7 +54,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker build --target builder --platform "linux/$goarch" -t "$tag" "$repo_root" || exit 1
+build_args=()
+for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GOPROXY; do
+  if [ -n "${!var:-}" ]; then
+    build_args+=(--build-arg "$var=${!var}")
+  fi
+done
+
+docker build --network=host --target builder --platform "linux/$goarch" "${build_args[@]}" -t "$tag" "$repo_root" || exit 1
 container="geokeep-builder-tmp-$$"
 docker create --name "$container" "$tag" >/dev/null || exit 1
 docker cp "$container:/geokeep" "$output/geokeep" || exit 1

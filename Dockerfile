@@ -6,18 +6,27 @@ COPY web/ ./
 RUN npm run build
 
 FROM golang:1.27-alpine AS builder
-ENV GOPROXY="https://goproxy.cn,direct"
+ARG GOPROXY="https://goproxy.cn|https://mirrors.aliyun.com/goproxy|https://goproxy.io|https://proxy.golang.org,direct"
+ENV GOPROXY="${GOPROXY}"
 ENV GO111MODULE=on
 WORKDIR /src
 COPY . .
 COPY --from=web-builder /static/dist ./static/dist
-RUN if [ -s geokeep ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    if [ -s geokeep ]; then \
         echo "Binary already exists, skipping build"; \
         chmod +x geokeep; \
         cp geokeep /geokeep; \
     else \
         echo "Building Go binary from source"; \
-        go mod download && \
+        i=1; \
+        until go mod download; do \
+            if [ "$i" -ge 3 ]; then exit 1; fi; \
+            echo "go mod download failed (attempt $i), retrying..."; \
+            i=$((i + 1)); \
+            sleep 2; \
+        done; \
         CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /geokeep .; \
     fi
 

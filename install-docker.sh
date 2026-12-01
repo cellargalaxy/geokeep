@@ -52,9 +52,18 @@ else
   chown -R "$host_uid:$host_gid" "$resource" 2>/dev/null || true
 fi
 
+build_args=()
+for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GOPROXY; do
+  if [ -n "${!var:-}" ]; then
+    build_args+=(--build-arg "$var=${!var}")
+  fi
+done
+
 docker stop "$server_name" 2>/dev/null || true
 docker rm "$server_name" 2>/dev/null || true
 docker build \
+  --network=host \
+  "${build_args[@]}" \
   --build-arg TZ="$timezone" \
   --build-arg UID="$host_uid" \
   --build-arg GID="$host_gid" \
