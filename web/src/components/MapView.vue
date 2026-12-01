@@ -4,6 +4,30 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { t } from '../i18n'
 import type { Lang, LocalPrefs, MapType, PointItem, PointStats, Theme } from '../types'
+import {
+  DEFAULT_VERTICAL_FOV,
+  GROUND_DEFAULT_EYE_HEIGHT,
+  GROUND_DEFAULT_PITCH,
+  GROUND_DEFAULT_ZOOM,
+  GROUND_MAX_EYE_HEIGHT,
+  GROUND_MAX_PITCH,
+  GROUND_MAX_ZOOM,
+  GROUND_MIN_EYE_HEIGHT,
+  GROUND_MIN_PITCH,
+  GROUND_MIN_ZOOM,
+  TERRAIN_DEM_MAX_ZOOM,
+  TERRAIN_EXAGGERATION,
+  clamp,
+  computeGroundLookTarget,
+  computeGroundNearFarZ,
+  createGroundTileZoomCalculator,
+  groundEyeAltitudeMeters,
+  groundLookDistanceForZoom,
+  normalizeBearing,
+  terrainToRealElevation,
+  wrapBearing,
+  zoomFactorToFov,
+} from '../utils/groundCamera'
 import { attachOutdoorLabels, attachSatelliteOverlay, buildMapStyle } from '../utils/mapStyles'
 import { registerTileCacheProtocol, transformTileRequest } from '../utils/tileCache'
 
@@ -34,9 +58,37 @@ let didInitialFit = false
 let pendingFitAfterLoad = false
 let lastHandledFitTrigger = props.fitTrigger
 
-// 3D 视角状态（与地图手势双向同步）
-const cameraPitch = ref(props.mapType === 'satellite3d' ? Math.max(props.initialViewport?.pitch ?? 58, 0) : 0)
+// 视角状态（与地图手势双向同步，2D 支持水平旋转，3D 支持俯视至 90° 与定点地面观景）
+const DEFAULT_3D_PITCH = 45
+const cameraPitch = ref(
+  props.mapType === 'satellite3d' ? Math.max(props.initialViewport?.pitch ?? DEFAULT_3D_PITCH, 0) : 0,
+)
 const cameraBearing = ref(normalizeBearing(props.initialViewport?.bearing ?? 0))
+
+// 3D 定点地面观景状态
+interface GroundViewState {
+  lng: number
+  lat: number
+  terrainEle: number
+}
+const pickingGroundPoint = ref(false)
+const groundView = ref<GroundViewState | null>(null)
+const groundEyeHeight = ref(GROUND_DEFAULT_EYE_HEIGHT)
+const groundZoom = ref(GROUND_DEFAULT_ZOOM)
+let groundBearing = 0
+let groundPitch = GROUND_DEFAULT_PITCH
+let savedOrbitCamera: {
+  center: [number, number]
+  zoom: number
+  pitch: number
+  bearing: number
+} | null = null
+const activePointers = new Map<number, { x: number; y: number }>()
+let lastPinchDist = 0
+
+const groundRealElevation = computed(() =>
+  groundView.value ? Math.round(terrainToRealElevation(groundView.value.terrainEle)) : 0,
+)
 
 // 回放状态
 const panelOpen = ref(true)
@@ -48,12 +100,6 @@ const playbackProgress = ref(0)
 let rafId: number | null = null
 let lastFrameMs = 0
 let lastCameraEaseMs = 0
-
-function normalizeBearing(deg: number): number {
-  let val = ((deg + 180) % 360 + 360) % 360 - 180
-  if (val === -180) val = 180
-  return Math.round(val)
-}
 
 function isValidRenderCoord(pt: Pick<PointItem, 'latitude' | 'longitude'>): boolean {
   return (
@@ -271,6 +317,10 @@ function ensureOverlayLayers() {
   } else {
     ;(map.getSource('geokeep-playback') as maplibregl.GeoJSONSource).setData(buildPlaybackGeoJson())
   }
+
+  if (groundView.value) {
+    setGroundTileLod(true)
+  }
 }
 
 function updatePlaybackMarker(forceFollow = false) {
@@ -294,6 +344,9 @@ function updatePlaybackMarker(forceFollow = false) {
 
 function fitToData() {
   if (!map || !styleLoaded || props.points.length === 0) return
+  if (groundView.value || pickingGroundPoint.value) {
+    exitGroundView(false)
+  }
   const renderable = props.points.filter(isValidRenderCoord)
   if (renderable.length === 0) return
   const list = props.showAnomalies ? renderable : renderable.filter((pt) => !pt.anomaly)
@@ -309,12 +362,13 @@ function fitToData() {
     if (pt.latitude > maxLat) maxLat = pt.latitude
   }
   if (!Number.isFinite(minLng)) return
-  const targetPitch = props.mapType === 'satellite3d' ? (map.getPitch() > 0 ? map.getPitch() : 58) : 0
+  const targetPitch = props.mapType === 'satellite3d' ? (map.getPitch() > 0 ? map.getPitch() : DEFAULT_3D_PITCH) : 0
   if (minLng === maxLng && minLat === maxLat) {
     map.flyTo({
       center: [minLng, minLat],
       zoom: 14,
       pitch: targetPitch,
+      bearing: map.getBearing(),
     })
     return
   }
@@ -327,14 +381,268 @@ function fitToData() {
       padding: { top: 60, left: 50, right: 50, bottom: panelOpen.value ? 150 : 70 },
       maxZoom: 16,
       pitch: targetPitch,
-      bearing: props.mapType === 'satellite3d' ? map.getBearing() : 0,
+      bearing: map.getBearing(),
       duration: 600,
     },
   )
 }
 
+function setMapDefaultInteractions(enabled: boolean) {
+  if (!map) return
+  const handlers = [
+    map.dragPan,
+    map.scrollZoom,
+    map.boxZoom,
+    map.dragRotate,
+    map.doubleClickZoom,
+    map.touchZoomRotate,
+    map.touchPitch,
+    map.keyboard,
+  ]
+  for (const handler of handlers) {
+    if (!handler) continue
+    if (enabled) handler.enable()
+    else handler.disable()
+  }
+}
+
+const groundTerrainLod = createGroundTileZoomCalculator(0, 14)
+const groundHillshadeLod = createGroundTileZoomCalculator(0, TERRAIN_DEM_MAX_ZOOM)
+const groundImageryLod = createGroundTileZoomCalculator(0.8, 16)
+const groundVectorLod = createGroundTileZoomCalculator(0, 14)
+
+function setGroundTileLod(enabled: boolean) {
+  if (!map || !styleLoaded) return
+  const pairs: [string, ReturnType<typeof createGroundTileZoomCalculator>][] = [
+    ['terrainDem', groundTerrainLod],
+    ['hillshadeDem', groundHillshadeLod],
+    ['basemap', groundImageryLod],
+    ['openmaptiles', groundVectorLod],
+    ['geokeep-tracks', groundVectorLod],
+    ['geokeep-points', groundVectorLod],
+    ['geokeep-anomalies', groundVectorLod],
+    ['geokeep-playback', groundVectorLod],
+  ]
+  for (const [id, fn] of pairs) {
+    const source = map.getSource(id)
+    if (source) {
+      source.calculateTileZoom = enabled ? fn : undefined
+    }
+  }
+}
+
+function queryHighestTerrainElevation(lng: number, lat: number): number | null {
+  if (!map) return null
+  if (map.terrain) {
+    // 直接按 DEM 最高层级采样（MapLibre 自动回退到当前已加载的最精细瓦片），
+    // 避免 90° 平视时 queryTerrainElevation 内部默认覆盖瓦片计算退化到 0 级导致海拔采样失真
+    return map.terrain.getElevationForLngLatZoom(
+      new maplibregl.LngLat(lng, lat),
+      TERRAIN_DEM_MAX_ZOOM,
+    )
+  }
+  return map.queryTerrainElevation([lng, lat])
+}
+
+function applyGroundCamera() {
+  if (!map || !styleLoaded || !groundView.value) return
+  const { lng, lat, terrainEle } = groundView.value
+  const eyeAlt = groundEyeAltitudeMeters(terrainEle, groundEyeHeight.value)
+  const fov = zoomFactorToFov(groundZoom.value)
+  const lookDistance = groundLookDistanceForZoom(groundZoom.value)
+  // 关闭中心点自动贴地钳制，防止 MapLibre 每帧把前视目标点海拔覆盖到相机海拔导致旋转时海拔剧变或掉入山体
+  map.setCenterClampedToGround(false)
+  // 先调整光学视场角再计算机位参数，防止 cameraToCenterDistance 变化将机位拉离地面穿入山体
+  map.setVerticalFieldOfView(fov)
+  const { target, targetAltitudeMeters } = computeGroundLookTarget(
+    { lng, lat },
+    eyeAlt,
+    groundBearing,
+    groundPitch,
+    lookDistance,
+  )
+  const opts = map.calculateCameraOptionsFromTo(
+    new maplibregl.LngLat(lng, lat),
+    eyeAlt,
+    new maplibregl.LngLat(target.lng, target.lat),
+    targetAltitudeMeters,
+  )
+  opts.elevation = targetAltitudeMeters
+  opts.pitch = groundPitch
+  opts.bearing = groundBearing
+  map.jumpTo(opts)
+  // 固定近裁剪面为 3 米、远裁剪面为 250 公里：既防止 6 公里前视距下默认近裁剪面切穿近坡，又大幅提升远山深度精度
+  const { nearZ, farZ } = computeGroundNearFarZ(
+    map.transform.cameraToCenterDistance,
+    lookDistance,
+    groundPitch,
+  )
+  map.transform.overrideNearFarZ(nearZ, farZ)
+  map.triggerRepaint()
+  cameraBearing.value = normalizeBearing(groundBearing)
+  cameraPitch.value = Math.round(groundPitch)
+}
+
+function refreshGroundElevation() {
+  if (!map || !styleLoaded || !groundView.value || props.mapType !== 'satellite3d') return
+  const latestEle = queryHighestTerrainElevation(groundView.value.lng, groundView.value.lat)
+  if (
+    latestEle === null ||
+    !Number.isFinite(latestEle) ||
+    (latestEle === 0 && Math.abs(groundView.value.terrainEle) > 20)
+  ) {
+    return
+  }
+  if (Math.abs(latestEle - groundView.value.terrainEle) > 0.5) {
+    groundView.value = { ...groundView.value, terrainEle: latestEle }
+    applyGroundCamera()
+  }
+}
+
+function startPickGroundPoint() {
+  if (!map || !styleLoaded || props.mapType !== 'satellite3d') return
+  stopPlayback()
+  pickingGroundPoint.value = true
+}
+
+function cancelPickGroundPoint() {
+  pickingGroundPoint.value = false
+}
+
+function enterGroundView(lng: number, lat: number) {
+  if (!map || !styleLoaded || props.mapType !== 'satellite3d') return
+  if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lat) > 85) return
+  stopPlayback()
+  if (!groundView.value) {
+    const center = map.getCenter()
+    savedOrbitCamera = {
+      center: [center.lng, center.lat],
+      zoom: map.getZoom(),
+      pitch: map.getPitch(),
+      bearing: map.getBearing(),
+    }
+  }
+  const terrainEle = queryHighestTerrainElevation(lng, lat) ?? 0
+  groundBearing = wrapBearing(map.getBearing())
+  groundPitch = GROUND_DEFAULT_PITCH
+  groundZoom.value = GROUND_DEFAULT_ZOOM
+  groundEyeHeight.value = GROUND_DEFAULT_EYE_HEIGHT
+  pickingGroundPoint.value = false
+  groundView.value = { lng, lat, terrainEle }
+  activePointers.clear()
+  lastPinchDist = 0
+  setMapDefaultInteractions(false)
+  map.setCenterClampedToGround(false)
+  setGroundTileLod(true)
+  applyGroundCamera()
+}
+
+function exitGroundView(restoreCamera = true) {
+  activePointers.clear()
+  lastPinchDist = 0
+  pickingGroundPoint.value = false
+  const wasActive = groundView.value !== null
+  groundView.value = null
+  if (!map) {
+    savedOrbitCamera = null
+    return
+  }
+  if (wasActive) {
+    setMapDefaultInteractions(true)
+    setGroundTileLod(false)
+    map.transform.clearNearFarZOverride()
+    map.setCenterClampedToGround(true)
+    map.setVerticalFieldOfView(DEFAULT_VERTICAL_FOV)
+    if (restoreCamera && savedOrbitCamera) {
+      map.jumpTo(savedOrbitCamera)
+      cameraPitch.value = Math.round(savedOrbitCamera.pitch)
+      cameraBearing.value = normalizeBearing(savedOrbitCamera.bearing)
+    }
+  }
+  savedOrbitCamera = null
+}
+
+function repickGroundPoint() {
+  exitGroundView(true)
+  pickingGroundPoint.value = true
+}
+
+function onGroundPointerDown(event: PointerEvent) {
+  if (!groundView.value || !mapContainer.value) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  if ((event.target as HTMLElement | null)?.closest('.maplibregl-ctrl')) return
+  activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  try {
+    mapContainer.value.setPointerCapture(event.pointerId)
+  } catch {
+    // 忽略不支持指针捕获的设备
+  }
+  if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values())
+    lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+  }
+}
+
+function onGroundPointerMove(event: PointerEvent) {
+  if (!groundView.value || !mapContainer.value || !activePointers.has(event.pointerId)) return
+  const prev = activePointers.get(event.pointerId)!
+  const dx = event.clientX - prev.x
+  const dy = event.clientY - prev.y
+  activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+
+  if (activePointers.size === 1) {
+    const height = Math.max(200, mapContainer.value.clientHeight)
+    const fov = zoomFactorToFov(groundZoom.value)
+    const degPerPx = fov / height
+    groundBearing = wrapBearing(groundBearing - dx * degPerPx * 1.15)
+    groundPitch = clamp(groundPitch + dy * degPerPx * 0.9, GROUND_MIN_PITCH, GROUND_MAX_PITCH)
+    applyGroundCamera()
+  } else if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values())
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)
+    if (lastPinchDist > 10 && dist > 10) {
+      groundZoom.value = clamp(
+        groundZoom.value * (dist / lastPinchDist),
+        GROUND_MIN_ZOOM,
+        GROUND_MAX_ZOOM,
+      )
+      applyGroundCamera()
+    }
+    lastPinchDist = dist
+  }
+}
+
+function onGroundPointerUp(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (activePointers.size < 2) {
+    lastPinchDist = 0
+  }
+}
+
+function onGroundWheel(event: WheelEvent) {
+  if (!groundView.value) return
+  event.preventDefault()
+  const scale = event.deltaY < 0 ? 1.12 : 1 / 1.12
+  groundZoom.value = clamp(groundZoom.value * scale, GROUND_MIN_ZOOM, GROUND_MAX_ZOOM)
+  applyGroundCamera()
+}
+
+function onKeyDown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (groundView.value) {
+    exitGroundView(true)
+  } else if (pickingGroundPoint.value) {
+    cancelPickGroundPoint()
+  }
+}
+
 function onPitchInput(event: Event) {
   const val = Number((event.target as HTMLInputElement).value)
+  if (groundView.value) {
+    groundPitch = clamp(val, GROUND_MIN_PITCH, GROUND_MAX_PITCH)
+    applyGroundCamera()
+    return
+  }
   cameraPitch.value = val
   if (map && styleLoaded) {
     map.setPitch(val)
@@ -343,24 +651,58 @@ function onPitchInput(event: Event) {
 
 function onBearingInput(event: Event) {
   const val = Number((event.target as HTMLInputElement).value)
+  if (groundView.value) {
+    groundBearing = wrapBearing(val)
+    applyGroundCamera()
+    return
+  }
   cameraBearing.value = val
   if (map && styleLoaded) {
     map.setBearing(val)
   }
 }
 
+function onGroundZoomInput(event: Event) {
+  const val = Number((event.target as HTMLInputElement).value)
+  groundZoom.value = clamp(val, GROUND_MIN_ZOOM, GROUND_MAX_ZOOM)
+  applyGroundCamera()
+}
+
+function onGroundEyeHeightInput(event: Event) {
+  const val = Number((event.target as HTMLInputElement).value)
+  groundEyeHeight.value = clamp(val, GROUND_MIN_EYE_HEIGHT, GROUND_MAX_EYE_HEIGHT)
+  applyGroundCamera()
+}
+
 function rotateBearing(delta: number) {
   if (!map || !styleLoaded) return
+  if (groundView.value) {
+    groundBearing = wrapBearing(groundBearing + delta)
+    applyGroundCamera()
+    return
+  }
   const next = normalizeBearing(map.getBearing() + delta)
   cameraBearing.value = next
   map.easeTo({ bearing: next, duration: 250 })
 }
 
-function reset3dCamera() {
+function resetCamera() {
   if (!map || !styleLoaded) return
-  cameraPitch.value = 58
+  if (groundView.value) {
+    groundBearing = 0
+    groundPitch = GROUND_DEFAULT_PITCH
+    groundZoom.value = GROUND_DEFAULT_ZOOM
+    groundEyeHeight.value = GROUND_DEFAULT_EYE_HEIGHT
+    applyGroundCamera()
+    return
+  }
   cameraBearing.value = 0
-  map.easeTo({ pitch: 58, bearing: 0, duration: 350 })
+  if (props.mapType === 'satellite3d') {
+    cameraPitch.value = DEFAULT_3D_PITCH
+    map.easeTo({ pitch: DEFAULT_3D_PITCH, bearing: 0, duration: 350 })
+  } else {
+    map.easeTo({ bearing: 0, duration: 300 })
+  }
 }
 
 function stopPlayback() {
@@ -377,13 +719,16 @@ function togglePlay() {
     stopPlayback()
     return
   }
+  if (groundView.value || pickingGroundPoint.value) {
+    exitGroundView(false)
+  }
   if (playbackProgress.value >= playbackPoints.value.length - 1) {
     playbackProgress.value = 0
   }
   playing.value = true
   lastFrameMs = performance.now()
   if (props.mapType === 'satellite3d' && map && map.getPitch() < 20) {
-    map.easeTo({ pitch: 58, duration: 500 })
+    map.easeTo({ pitch: DEFAULT_3D_PITCH, duration: 500 })
   }
   rafId = requestAnimationFrame(stepPlayback)
 }
@@ -411,6 +756,9 @@ function stepPlayback(now: number) {
 }
 
 function onScrub(event: Event) {
+  if (groundView.value && followCamera.value) {
+    exitGroundView(false)
+  }
   const value = Number((event.target as HTMLInputElement).value)
   playbackProgress.value = value
   updatePlaybackMarker(true)
@@ -439,28 +787,36 @@ function formatDuration(sec: number): string {
   return parts.join(' ')
 }
 
+let cleanupGroundListeners: (() => void) | null = null
+
 onMounted(() => {
-  if (!mapContainer.value) return
+  const container = mapContainer.value
+  if (!container) return
   if (props.fitTrigger !== lastHandledFitTrigger) {
     lastHandledFitTrigger = props.fitTrigger
     pendingFitAfterLoad = true
   }
   registerTileCacheProtocol(maplibregl)
   const vp = props.initialViewport
-  const initPitch = props.mapType === 'satellite3d' ? Math.max(vp?.pitch ?? 58, 45) : 0
-  const initBearing = props.mapType === 'satellite3d' ? (vp?.bearing ?? 0) : 0
+  const initPitch =
+    props.mapType === 'satellite3d'
+      ? vp?.pitch && vp.pitch > 0
+        ? vp.pitch
+        : DEFAULT_3D_PITCH
+      : 0
+  const initBearing = vp?.bearing ?? 0
   cameraPitch.value = Math.round(initPitch)
   cameraBearing.value = normalizeBearing(initBearing)
 
   map = new maplibregl.Map({
-    container: mapContainer.value,
+    container,
     style: buildMapStyle(props.mapType, props.theme),
     transformRequest: transformTileRequest,
     center: vp ? [vp.lng, vp.lat] : [116.4, 39.9],
     zoom: vp ? vp.zoom : 4,
     pitch: initPitch,
     bearing: initBearing,
-    maxPitch: 85,
+    maxPitch: 90,
     dragRotate: true,
     pitchWithRotate: true,
     touchPitch: true,
@@ -468,16 +824,31 @@ onMounted(() => {
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right')
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-left')
 
+  container.addEventListener('pointerdown', onGroundPointerDown)
+  container.addEventListener('pointermove', onGroundPointerMove)
+  container.addEventListener('pointerup', onGroundPointerUp)
+  container.addEventListener('pointercancel', onGroundPointerUp)
+  container.addEventListener('wheel', onGroundWheel, { passive: false })
+  window.addEventListener('keydown', onKeyDown)
+  cleanupGroundListeners = () => {
+    container.removeEventListener('pointerdown', onGroundPointerDown)
+    container.removeEventListener('pointermove', onGroundPointerMove)
+    container.removeEventListener('pointerup', onGroundPointerUp)
+    container.removeEventListener('pointercancel', onGroundPointerUp)
+    container.removeEventListener('wheel', onGroundWheel)
+    window.removeEventListener('keydown', onKeyDown)
+  }
+
   map.on('style.load', () => {
     if (!map) return
     styleLoaded = true
     if (props.mapType === 'street') {
       attachOutdoorLabels(map, props.lang, props.theme === 'dark')
-    } else if (props.mapType === 'satellite2d') {
+    } else if (props.mapType === 'satellite2d' || props.mapType === 'satellite3d') {
       attachSatelliteOverlay(map, props.lang, props.showSatOverlay)
     }
     if (props.mapType === 'satellite3d' && map.getSource('terrainDem')) {
-      map.setTerrain({ source: 'terrainDem', exaggeration: 1.3 })
+      map.setTerrain({ source: 'terrainDem', exaggeration: TERRAIN_EXAGGERATION })
     } else if (map.getTerrain()) {
       map.setTerrain(null)
     }
@@ -485,13 +856,12 @@ onMounted(() => {
 
     if (pendingCameraTransition === 'to3d') {
       pendingCameraTransition = null
-      cameraPitch.value = 58
-      map.easeTo({ pitch: 58, duration: 500 })
+      cameraPitch.value = DEFAULT_3D_PITCH
+      map.easeTo({ pitch: DEFAULT_3D_PITCH, duration: 500 })
     } else if (pendingCameraTransition === 'to2d') {
       pendingCameraTransition = null
       cameraPitch.value = 0
-      cameraBearing.value = 0
-      map.easeTo({ pitch: 0, bearing: 0, duration: 400 })
+      map.easeTo({ pitch: 0, duration: 400 })
     } else if (pendingFitAfterLoad && props.points.length > 0) {
       pendingFitAfterLoad = false
       didInitialFit = true
@@ -502,20 +872,44 @@ onMounted(() => {
     }
   })
 
+  map.on('click', (e) => {
+    if (pickingGroundPoint.value && props.mapType === 'satellite3d' && styleLoaded) {
+      enterGroundView(e.lngLat.lng, e.lngLat.lat)
+    }
+  })
+
+  map.on('sourcedata', (e) => {
+    if (groundView.value && e.sourceId === 'terrainDem' && (e.isSourceLoaded || Boolean(e.tile))) {
+      refreshGroundElevation()
+    }
+  })
+
+  map.on('idle', () => {
+    if (groundView.value) {
+      refreshGroundElevation()
+    }
+  })
+
+  map.on('resize', () => {
+    if (groundView.value) {
+      applyGroundCamera()
+    }
+  })
+
   map.on('pitch', () => {
-    if (map) {
+    if (map && !groundView.value) {
       cameraPitch.value = Math.round(map.getPitch())
     }
   })
 
   map.on('rotate', () => {
-    if (map) {
+    if (map && !groundView.value) {
       cameraBearing.value = normalizeBearing(map.getBearing())
     }
   })
 
   map.on('moveend', () => {
-    if (!map) return
+    if (!map || groundView.value) return
     const center = map.getCenter()
     emit('viewport-change', {
       lng: Number(center.lng.toFixed(5)),
@@ -529,6 +923,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPlayback()
+  exitGroundView(false)
+  if (cleanupGroundListeners) {
+    cleanupGroundListeners()
+    cleanupGroundListeners = null
+  }
   if (map) {
     map.remove()
     map = null
@@ -544,6 +943,9 @@ watch(
       return
     }
     stopPlayback()
+    if (groundView.value || pickingGroundPoint.value) {
+      exitGroundView(false)
+    }
     // 切换样式前必须先停掉镜头动画并卸载 3D 地形，否则样式过渡期间触发地形深度绘制会导致渲染队列死锁黑屏
     map.stop()
     if (map.getTerrain()) {
@@ -567,7 +969,7 @@ watch(
     if (!map || !styleLoaded) return
     if (props.mapType === 'street') {
       attachOutdoorLabels(map, newLang, props.theme === 'dark')
-    } else if (props.mapType === 'satellite2d') {
+    } else if (props.mapType === 'satellite2d' || props.mapType === 'satellite3d') {
       attachSatelliteOverlay(map, newLang, newSatOverlay)
     }
   },
@@ -627,7 +1029,14 @@ watch(
 
 <template>
   <div class="map-shell">
-    <div ref="mapContainer" class="map-canvas"></div>
+    <div
+      ref="mapContainer"
+      class="map-canvas"
+      :class="{
+        'map-picking': pickingGroundPoint,
+        'map-ground-view': groundView !== null,
+      }"
+    ></div>
 
     <div class="map-floating-actions">
       <button v-if="points.length > 0" class="btn btn-secondary btn-sm shadow-sm" @click="fitToData">
@@ -636,13 +1045,18 @@ watch(
       <span v-if="loading" class="badge badge-running shadow-sm">{{ t(lang, 'loading') }}</span>
     </div>
 
-    <div v-if="mapType === 'satellite3d'" class="camera-3d-panel shadow-sm">
-      <div class="camera-3d-row">
+    <div class="camera-3d-panel shadow-sm">
+      <div v-if="groundView" class="ground-view-meta mono">
+        <span>{{ groundView.lat.toFixed(4) }}, {{ groundView.lng.toFixed(4) }}</span>
+        <span>{{ t(lang, 'groundElevation') }} {{ groundRealElevation }}m</span>
+      </div>
+
+      <div v-if="mapType === 'satellite3d'" class="camera-3d-row">
         <span class="camera-3d-label">{{ t(lang, 'cameraPitch') }}</span>
         <input
           type="range"
-          min="0"
-          max="80"
+          :min="groundView ? GROUND_MIN_PITCH : 0"
+          :max="GROUND_MAX_PITCH"
           step="1"
           :value="cameraPitch"
           class="camera-3d-slider"
@@ -650,6 +1064,7 @@ watch(
         />
         <span class="mono camera-3d-val">{{ cameraPitch }}°</span>
       </div>
+
       <div class="camera-3d-row">
         <span class="camera-3d-label">{{ t(lang, 'cameraBearing') }}</span>
         <input
@@ -663,11 +1078,71 @@ watch(
         />
         <span class="mono camera-3d-val">{{ cameraBearing }}°</span>
       </div>
+
+      <div v-if="groundView" class="camera-3d-row">
+        <span class="camera-3d-label">{{ t(lang, 'groundZoom') }}</span>
+        <input
+          type="range"
+          :min="GROUND_MIN_ZOOM"
+          :max="GROUND_MAX_ZOOM"
+          step="0.1"
+          :value="groundZoom"
+          class="camera-3d-slider"
+          @input="onGroundZoomInput"
+        />
+        <span class="mono camera-3d-val">{{ groundZoom.toFixed(1) }}x</span>
+      </div>
+
+      <div v-if="groundView" class="camera-3d-row">
+        <span class="camera-3d-label">{{ t(lang, 'groundEyeHeight') }}</span>
+        <input
+          type="range"
+          :min="GROUND_MIN_EYE_HEIGHT"
+          :max="GROUND_MAX_EYE_HEIGHT"
+          step="1"
+          :value="groundEyeHeight"
+          class="camera-3d-slider"
+          @input="onGroundEyeHeightInput"
+        />
+        <span class="mono camera-3d-val">{{ groundEyeHeight }}m</span>
+      </div>
+
       <div class="camera-3d-actions">
         <button class="btn btn-secondary btn-sm" @click="rotateBearing(-45)">↺ -45°</button>
         <button class="btn btn-secondary btn-sm" @click="rotateBearing(45)">↻ +45°</button>
-        <button class="btn btn-ghost btn-sm" @click="reset3dCamera">{{ t(lang, 'cameraReset') }}</button>
+        <button class="btn btn-ghost btn-sm" @click="resetCamera">{{ t(lang, 'cameraReset') }}</button>
       </div>
+
+      <template v-if="mapType === 'satellite3d'">
+        <div class="camera-divider"></div>
+        <div v-if="pickingGroundPoint" class="ground-view-hint">
+          {{ t(lang, 'groundViewPickHint') }}
+        </div>
+        <div class="camera-3d-actions">
+          <button
+            v-if="!groundView && !pickingGroundPoint"
+            class="btn btn-primary btn-sm btn-block"
+            @click="startPickGroundPoint"
+          >
+            {{ t(lang, 'groundView') }}
+          </button>
+          <button
+            v-else-if="pickingGroundPoint"
+            class="btn btn-secondary btn-sm btn-block"
+            @click="cancelPickGroundPoint"
+          >
+            {{ t(lang, 'groundViewCancel') }}
+          </button>
+          <template v-else>
+            <button class="btn btn-secondary btn-sm" style="flex: 1" @click="repickGroundPoint">
+              {{ t(lang, 'groundViewRepick') }}
+            </button>
+            <button class="btn btn-danger btn-sm" style="flex: 1" @click="exitGroundView(true)">
+              {{ t(lang, 'groundViewExit') }}
+            </button>
+          </template>
+        </div>
+      </template>
     </div>
 
     <div class="playback-panel" :class="{ collapsed: !panelOpen }">

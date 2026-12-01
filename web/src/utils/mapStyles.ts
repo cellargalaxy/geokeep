@@ -81,6 +81,15 @@ export function buildMapStyle(mapType: MapType, theme: Theme): StyleSpecificatio
   // 真实三维地形在 style.load 后由 map.setTerrain 挂载并在切离前先卸载，避免样式切换期崩溃
   return {
     version: 8,
+    glyphs: OPENFREEMAP_GLYPHS_URL,
+    sky: {
+      'sky-color': '#78b7f0',
+      'sky-horizon-blend': 0.5,
+      'horizon-color': '#dbeafe',
+      'horizon-fog-blend': 0.5,
+      'fog-color': '#e2e8f0',
+      'fog-ground-blend': 0.5,
+    },
     sources: {
       basemap: {
         type: 'raster',
@@ -90,6 +99,11 @@ export function buildMapStyle(mapType: MapType, theme: Theme): StyleSpecificatio
         tileSize: 256,
         maxzoom: 18,
         attribution: 'Tiles &copy; Esri',
+      },
+      openmaptiles: {
+        type: 'vector',
+        url: OPENFREEMAP_PLANET_URL,
+        attribution: '&copy; OpenStreetMap contributors',
       },
       terrainDem: {
         type: 'raster-dem',
@@ -208,7 +222,7 @@ export function attachOutdoorLabels(map: maplibregl.Map, lang: Lang, isDark: boo
   }
 }
 
-// 为 2D 卫星地图叠加矢量道路、林道、徒步步道、路名、行政地名及山峰/保护区标注
+// 为 2D / 3D 卫星地图叠加矢量道路、林道、徒步步道、路名、行政地名及山峰/保护区标注
 export function attachSatelliteOverlay(
   map: maplibregl.Map,
   lang: Lang,

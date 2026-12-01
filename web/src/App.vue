@@ -457,7 +457,10 @@ onMounted(async () => {
             </option>
           </select>
 
-          <label v-if="viewMode === 'map' && prefs.mapType === 'satellite2d'" class="toggle-chip">
+          <label
+            v-if="viewMode === 'map' && (prefs.mapType === 'satellite2d' || prefs.mapType === 'satellite3d')"
+            class="toggle-chip"
+          >
             <input v-model="prefs.showSatOverlay" type="checkbox" />
             <span>{{ t(prefs.lang, 'showSatOverlay') }}</span>
           </label>

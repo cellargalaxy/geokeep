@@ -474,6 +474,49 @@ body,
   gap: 6px;
 }
 
+.camera-divider {
+  border-top: 1px solid var(--border);
+  margin: 2px 0;
+}
+
+.ground-view-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--primary);
+  background: rgba(37, 99, 235, 0.1);
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.ground-view-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.map-picking,
+.map-picking canvas {
+  cursor: crosshair !important;
+}
+
+.map-ground-view,
+.map-ground-view canvas {
+  cursor: grab !important;
+}
+
+.map-ground-view:active,
+.map-ground-view:active canvas {
+  cursor: grabbing !important;
+}
+
+.map-ground-view .maplibregl-ctrl-top-right {
+  display: none;
+}
+
 .playback-panel {
   position: absolute;
   left: 50%;

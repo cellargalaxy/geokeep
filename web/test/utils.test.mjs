@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import test from 'node:test'
+import {
+  DEFAULT_VERTICAL_FOV,
+  GROUND_BASE_LOOK_DISTANCE_METERS,
+  GROUND_FAR_Z_METERS,
+  GROUND_MIN_EYE_HEIGHT,
+  GROUND_NEAR_Z_METERS,
+  TERRAIN_DEM_MAX_ZOOM,
+  TERRAIN_EXAGGERATION,
+  computeGroundLookTarget,
+  computeGroundNearFarZ,
+  createGroundTileZoomCalculator,
+  groundEyeAltitudeMeters,
+  groundLookDistanceForZoom,
+  normalizeBearing,
+  terrainToRealElevation,
+  wrapBearing,
+  zoomFactorToFov,
+} from '../src/utils/groundCamera.ts'
+import { buildMapStyle } from '../src/utils/mapStyles.ts'
 import { parseTrackText } from '../src/utils/parsers.ts'
 import { hashPasswordOffline, pbkdf2Sha256Fallback } from '../src/utils/password.ts'
 import {
@@ -347,4 +366,97 @@ test('tileCache falls back on IndexedDB onblocked, recovers on unblock, and hand
     globalThis.indexedDB = prevIndexedDb
     globalThis.fetch = prevFetch
   }
+})
+
+test('groundCamera normalizes bearing, computes optical FOV zoom, and aims horizontally at pitch 90', () => {
+  assert.equal(normalizeBearing(0), 0)
+  assert.equal(normalizeBearing(180), 180)
+  assert.equal(normalizeBearing(-180), 180)
+  assert.equal(normalizeBearing(270), -90)
+  assert.equal(normalizeBearing(-270), 90)
+  assert.ok(Math.abs(wrapBearing(370.5) - 10.5) < 1e-9)
+
+  // 1x 对应默认视场角，倍镜放大时视场角严格缩小、广角时放大
+  assert.ok(Math.abs(zoomFactorToFov(1) - DEFAULT_VERTICAL_FOV) < 1e-6)
+  assert.ok(zoomFactorToFov(4) < zoomFactorToFov(2))
+  assert.ok(zoomFactorToFov(0.7) > DEFAULT_VERTICAL_FOV)
+
+  // 真实海拔还原应抵消地形夸张系数，眼高增量应与地形夸张系数同尺度
+  assert.ok(Math.abs(terrainToRealElevation(3900 * TERRAIN_EXAGGERATION) - 3900) < 1e-6)
+  assert.ok(
+    Math.abs(groundEyeAltitudeMeters(3900 * TERRAIN_EXAGGERATION, 20) - (3900 + 20) * TERRAIN_EXAGGERATION) <
+      1e-6,
+  )
+  assert.ok(
+    Math.abs(
+      groundEyeAltitudeMeters(1000, 1) - (1000 + GROUND_MIN_EYE_HEIGHT * TERRAIN_EXAGGERATION),
+    ) < 1e-6,
+  )
+
+  // 前视瞄准距离随光学倍镜等比缩放，保证近裁剪面恒定
+  assert.equal(groundLookDistanceForZoom(1), GROUND_BASE_LOOK_DISTANCE_METERS)
+  assert.equal(groundLookDistanceForZoom(4), GROUND_BASE_LOOK_DISTANCE_METERS * 4)
+  assert.ok(groundLookDistanceForZoom(0.7) < GROUND_BASE_LOOK_DISTANCE_METERS)
+
+  // 90 度纯水平观测时目标海拔与眼高严格一致，向北望纬度增大、经度不变
+  const north = computeGroundLookTarget({ lng: 102.9, lat: 31.1 }, 4200, 0, 90, 1000)
+  assert.equal(north.targetAltitudeMeters, 4200)
+  assert.ok(north.target.lat > 31.108 && north.target.lat < 31.11)
+  assert.ok(Math.abs(north.target.lng - 102.9) < 1e-6)
+
+  // 向东望经度增大，75 度俯视时目标海拔低于眼高
+  const eastDown = computeGroundLookTarget({ lng: 102.9, lat: 31.1 }, 4200, 90, 75, 1000)
+  assert.ok(eastDown.target.lng > 102.909 && eastDown.target.lng < 102.912)
+  assert.ok(eastDown.targetAltitudeMeters < 4200 - 250)
+
+  // 跨国际日期变更线向东望应正确归回 [-180, 180]
+  const crossDateLine = computeGroundLookTarget({ lng: 179.999, lat: 0 }, 100, 90, 90, 1000)
+  assert.ok(crossDateLine.target.lng < -179.9 && crossDateLine.target.lng > -180)
+})
+
+test('createGroundTileZoomCalculator keeps near and distant mountains/routes crisp and computeGroundNearFarZ locks 3m..250km', () => {
+  const terrainCalc = createGroundTileZoomCalculator(0, 14)
+  const vectorCalc = createGroundTileZoomCalculator(0, 14)
+  const imageryCalc = createGroundTileZoomCalculator(0.8, 16)
+  // 模拟 lat=31°、1x 光学倍镜（前视 6000m，对应 mapZoom≈13.88，terrainRTT centerZoom=12.88，vector=13.88，basemap=14.88）
+  const circum = 40075016.68557849 * Math.cos((31 * Math.PI) / 180)
+  const center1x = GROUND_BASE_LOOK_DISTANCE_METERS / circum
+  const dist1km = 1000 / circum
+  const dist10km = 10000 / circum
+  const dist40km = 40000 / circum
+
+  // 90 度纯水平时 distanceToTileZ = 0，近处与远处均保持高精度且不退化到 0 级
+  assert.equal(Math.floor(terrainCalc(12.88, dist1km, 0, center1x, 36.87)), 14)
+  assert.ok(Math.floor(terrainCalc(12.88, dist10km, 0, center1x, 36.87)) >= TERRAIN_DEM_MAX_ZOOM)
+  assert.ok(Math.floor(terrainCalc(12.88, dist40km, 0, center1x, 36.87)) >= 10)
+  assert.ok(Math.floor(vectorCalc(13.88, dist10km, 0, center1x, 36.87)) >= 13)
+  assert.ok(Math.floor(vectorCalc(13.88, dist40km, 0, center1x, 36.87)) >= 11)
+
+  // 近处受上限约束避免冗余细分
+  assert.equal(terrainCalc(12.88, 0, 0, center1x, 36.87), 14)
+  assert.equal(imageryCalc(14.88, 0, 0, center1x, 36.87), 16)
+
+  // 光学放大至 4x（前视 24km）时，40km 远峰瓦片层级应严格高于 1x（提升 2 级）
+  const center4x = (GROUND_BASE_LOOK_DISTANCE_METERS * 4) / circum
+  const zImg40km1x = imageryCalc(14.88, dist40km, 0, center1x, 36.87)
+  const zImg40km4x = imageryCalc(14.88, dist40km, 0, center4x, 9.5)
+  assert.ok(Math.abs(zImg40km4x - zImg40km1x - 2) < 1e-6)
+
+  // 裁剪面换算：90° 平视时 nearZ/farZ 与 3m/250km 严格对应
+  const c2c = 1350
+  const nf = computeGroundNearFarZ(c2c, GROUND_BASE_LOOK_DISTANCE_METERS, 90)
+  assert.ok(Math.abs(nf.nearZ / (c2c / GROUND_BASE_LOOK_DISTANCE_METERS) - GROUND_NEAR_Z_METERS) < 1e-9)
+  assert.ok(Math.abs(nf.farZ / (c2c / GROUND_BASE_LOOK_DISTANCE_METERS) - GROUND_FAR_Z_METERS) < 1e-6)
+  // 1 倍基线距离 6km 对应 MapLibre 5 倍透视裁剪范围 30km
+  assert.ok(GROUND_BASE_LOOK_DISTANCE_METERS * 5 >= 30000)
+})
+
+test('satellite3d style includes openmaptiles vector source and glyphs for road and label overlay', () => {
+  const style = buildMapStyle('satellite3d', 'light')
+  assert.equal(typeof style, 'object')
+  assert.ok(style.glyphs)
+  assert.ok(style.sources.basemap)
+  assert.ok(style.sources.openmaptiles)
+  assert.ok(style.sources.terrainDem)
+  assert.ok(style.sources.hillshadeDem)
 })
