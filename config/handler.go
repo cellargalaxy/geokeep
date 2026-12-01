@@ -1,7 +1,7 @@
 package config
 
 const (
-	ListenAddress = ":6765"
+	ListenAddress = ":7675"
 	AuthCookieKey = "geokeep_token"
 )
 
