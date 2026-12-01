@@ -62,17 +62,33 @@ export function groundEyeAltitudeMeters(
   return base + eye * TERRAIN_EXAGGERATION
 }
 
+const MAPLIBRE_MAX_HORIZON_DEG = 89.25
+
+// 计算定点地面观景的近/远裁剪面（像素单位）：
+// 1. 近裁剪面锁定在 3 米，防止 6 公里前视距下默认近裁剪面切穿近坡；
+// 2. MapLibre 的雾效透视矩阵以 cameraToSeaLevelDistance = slant + elevation / cos(min(pitch, 89.25°)) 为近面、farZ 为远面，
+//    若 farZ 小于 cameraToSeaLevelDistance，雾效矩阵会发生近远翻转导致地形雾深度溢出、整片山体瞬间发白；
+//    因此远裁剪面必须严格高于 cameraToSeaLevelDistance（取 2.5 倍并保底 250 公里）。
 export function computeGroundNearFarZ(
   cameraToCenterDistance: number,
   lookDistanceMeters: number,
   pitchDeg: number,
+  targetAltitudeMeters = 0,
 ): { nearZ: number; farZ: number } {
-  const pitchRad = (clamp(pitchDeg, GROUND_MIN_PITCH, GROUND_MAX_PITCH) * Math.PI) / 180
+  const clampedPitch = clamp(pitchDeg, GROUND_MIN_PITCH, GROUND_MAX_PITCH)
+  const pitchRad = (clampedPitch * Math.PI) / 180
   const slantMeters = Math.max(1, lookDistanceMeters / Math.max(0.1, Math.sin(pitchRad)))
+  const limitedPitchRad = (Math.min(clampedPitch, MAPLIBRE_MAX_HORIZON_DEG) * Math.PI) / 180
+  const safeAlt = Number.isFinite(targetAltitudeMeters) ? targetAltitudeMeters : 0
+  const camToSeaLevelMeters = Math.max(
+    slantMeters / 2,
+    slantMeters + safeAlt / Math.cos(limitedPitchRad),
+  )
+  const farMeters = Math.max(GROUND_FAR_Z_METERS, camToSeaLevelMeters * 2.5)
   const pxPerMeter = Math.max(1e-6, cameraToCenterDistance / slantMeters)
   return {
     nearZ: GROUND_NEAR_Z_METERS * pxPerMeter,
-    farZ: GROUND_FAR_Z_METERS * pxPerMeter,
+    farZ: farMeters * pxPerMeter,
   }
 }
 

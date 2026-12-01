@@ -406,9 +406,10 @@ function setMapDefaultInteractions(enabled: boolean) {
   }
 }
 
-const groundTerrainLod = createGroundTileZoomCalculator(0, 14)
-const groundHillshadeLod = createGroundTileZoomCalculator(0, TERRAIN_DEM_MAX_ZOOM)
-const groundImageryLod = createGroundTileZoomCalculator(0.8, 16)
+// 地形 RTT 瓦片上限控制在 13 级并留出偏置，确保即便 8 倍光学缩放时渲染瓦片数也安全低于 MapLibre 30 槽 RenderPool 上限
+const groundTerrainLod = createGroundTileZoomCalculator(0.35, 13)
+const groundHillshadeLod = createGroundTileZoomCalculator(0.35, TERRAIN_DEM_MAX_ZOOM)
+const groundImageryLod = createGroundTileZoomCalculator(0.8, 15)
 const groundVectorLod = createGroundTileZoomCalculator(0, 14)
 
 function setGroundTileLod(enabled: boolean) {
@@ -471,11 +472,12 @@ function applyGroundCamera() {
   opts.pitch = groundPitch
   opts.bearing = groundBearing
   map.jumpTo(opts)
-  // 固定近裁剪面为 3 米、远裁剪面为 250 公里：既防止 6 公里前视距下默认近裁剪面切穿近坡，又大幅提升远山深度精度
+  // 固定近裁剪面为 3 米，并按当前海拔与海平面视线距动态抬高远裁剪面，防止高海拔或缩放时雾效透视矩阵近远翻转导致山体发白
   const { nearZ, farZ } = computeGroundNearFarZ(
     map.transform.cameraToCenterDistance,
     lookDistance,
     groundPitch,
+    targetAltitudeMeters,
   )
   map.transform.overrideNearFarZ(nearZ, farZ)
   map.triggerRepaint()

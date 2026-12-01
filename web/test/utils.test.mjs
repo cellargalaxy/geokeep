@@ -442,11 +442,20 @@ test('createGroundTileZoomCalculator keeps near and distant mountains/routes cri
   const zImg40km4x = imageryCalc(14.88, dist40km, 0, center4x, 9.5)
   assert.ok(Math.abs(zImg40km4x - zImg40km1x - 2) < 1e-6)
 
-  // 裁剪面换算：90° 平视时 nearZ/farZ 与 3m/250km 严格对应
+  // 裁剪面换算：海平面时 nearZ/farZ 与 3m/250km 严格对应
   const c2c = 1350
-  const nf = computeGroundNearFarZ(c2c, GROUND_BASE_LOOK_DISTANCE_METERS, 90)
+  const nf = computeGroundNearFarZ(c2c, GROUND_BASE_LOOK_DISTANCE_METERS, 90, 0)
   assert.ok(Math.abs(nf.nearZ / (c2c / GROUND_BASE_LOOK_DISTANCE_METERS) - GROUND_NEAR_Z_METERS) < 1e-9)
   assert.ok(Math.abs(nf.farZ / (c2c / GROUND_BASE_LOOK_DISTANCE_METERS) - GROUND_FAR_Z_METERS) < 1e-6)
+  // 高海拔（如 5000m 山峰）叠加 8 倍光学缩放时，farZ 必须严格大于 MapLibre 雾效海平面视线距，杜绝雾效矩阵翻转致山体发白
+  const look8x = GROUND_BASE_LOOK_DISTANCE_METERS * 8
+  const c2c8x = c2c * 8
+  const highAlt = 5000 * TERRAIN_EXAGGERATION
+  const nfHigh = computeGroundNearFarZ(c2c8x, look8x, 90, highAlt)
+  const pxPerMeter8x = c2c8x / look8x
+  const camToSeaPx = (look8x + highAlt / Math.cos((89.25 * Math.PI) / 180)) * pxPerMeter8x
+  assert.ok(nfHigh.farZ > camToSeaPx * 2)
+  assert.ok(Math.abs(nfHigh.nearZ / pxPerMeter8x - GROUND_NEAR_Z_METERS) < 1e-9)
   // 1 倍基线距离 6km 对应 MapLibre 5 倍透视裁剪范围 30km
   assert.ok(GROUND_BASE_LOOK_DISTANCE_METERS * 5 >= 30000)
 })
